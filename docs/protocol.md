@@ -48,6 +48,8 @@ Relayed verbatim in both directions (host <-> viewer), after pairing:
 - `{type:"answer", sdp}` viewer -> host
 - `{type:"candidate", candidate, sdpMid, sdpMLineIndex}` both ways
 
+`candidate` needs string `candidate` and `sdpMid` (a null `sdpMid` is dropped) and a numeric `sdpMLineIndex`. If a room exceeds its relay rate limit, both sockets are closed with no message; treat it as `peer-left`.
+
 Messages larger than 16 KiB (bytes) are dropped. Viewer messages before `hello` other than `hello` are dropped.
 
 ## Media (WebRTC, video only)
