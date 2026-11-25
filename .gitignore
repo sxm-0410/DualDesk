@@ -1,0 +1,8 @@
+node_modules/
+.wrangler/
+.DS_Store
+build/
+DerivedData/
+*.xcodeproj
+playwright-report/
+test-results/

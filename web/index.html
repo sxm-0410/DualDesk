@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DualDesk</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #000; color: #eee; font: 16px system-ui, sans-serif; }
+    #pair { display: flex; flex-direction: column; gap: 12px; align-items: center; justify-content: center; height: 100%; }
+    #code { font-size: 32px; letter-spacing: 8px; width: 9ch; text-align: center; }
+    #status { min-height: 1.4em; color: #f88; }
+    #screen { display: none; width: 100%; height: 100%; object-fit: contain; background: #000; }
+    #bar { display: none; position: fixed; top: 8px; right: 8px; gap: 8px; }
+    #stats { display: none; position: fixed; bottom: 8px; left: 8px; font: 12px monospace; background: #000a; padding: 4px 8px; }
+    body.live #pair { display: none; }
+    body.live #screen { display: block; }
+    body.live #bar { display: flex; }
+    body.live.stats #stats { display: block; }
+  </style>
+</head>
+<body>
+  <div id="pair">
+    <h1>DualDesk</h1>
+    <p>Enter the code shown on your Mac</p>
+    <input id="code" inputmode="numeric" maxlength="6" autocomplete="off" autofocus>
+    <button id="go">Connect</button>
+    <div id="status" role="status"></div>
+  </div>
+  <video id="screen" autoplay playsinline muted></video>
+  <div id="bar"><button id="fs">Full screen</button><button id="st">Stats</button></div>
+  <div id="stats"></div>
+  <script src="viewer.js"></script>
+</body>
+</html>
