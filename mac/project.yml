@@ -55,6 +55,15 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/DualDesk.app/Contents/MacOS/DualDesk"
         BUNDLE_LOADER: "$(TEST_HOST)"
+  DisplayProbe:
+    type: tool
+    platform: macOS
+    sources: [DisplayProbe, DualDesk/Display]
+    settings:
+      base:
+        PRODUCT_NAME: DisplayProbe
+        PRODUCT_BUNDLE_IDENTIFIER: com.sxm.dualdesk.displayprobe
+        SWIFT_OBJC_BRIDGING_HEADER: DualDesk/DualDesk-Bridging-Header.h
 schemes:
   DualDesk:
     build:
@@ -63,3 +72,7 @@ schemes:
         DualDeskTests: [test]
     test:
       targets: [DualDeskTests]
+  DisplayProbe:
+    build:
+      targets:
+        DisplayProbe: all
