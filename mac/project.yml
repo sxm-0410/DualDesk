@@ -1,0 +1,65 @@
+name: DualDesk
+options:
+  bundleIdPrefix: com.sxm
+  deploymentTarget:
+    macOS: "14.0"
+packages:
+  WebRTC:
+    url: https://github.com/stasel/WebRTC
+    exactVersion: 158.0.0
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    ARCHS: arm64
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGN_STYLE: Manual
+    DEVELOPMENT_TEAM: ""
+    ENABLE_HARDENED_RUNTIME: NO
+targets:
+  DualDesk:
+    type: application
+    platform: macOS
+    sources: [DualDesk]
+    dependencies:
+      - package: WebRTC
+        product: WebRTC
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.sxm.dualdesk
+        SWIFT_OBJC_BRIDGING_HEADER: DualDesk/DualDesk-Bridging-Header.h
+        CODE_SIGN_ENTITLEMENTS: DualDesk/DualDesk.entitlements
+        ENABLE_APP_SANDBOX: NO
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: DualDesk/Info.plist
+    info:
+      path: DualDesk/Info.plist
+      properties:
+        CFBundleDisplayName: DualDesk
+        LSMinimumSystemVersion: "14.0"
+        NSScreenCaptureUsageDescription: DualDesk captures your screen to show it on another device.
+        NSLocalNetworkUsageDescription: DualDesk uses the local network to stream your display to another device.
+    entitlements:
+      path: DualDesk/DualDesk.entitlements
+      properties:
+        com.apple.security.app-sandbox: false
+  DualDeskTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [DualDeskTests]
+    dependencies:
+      - target: DualDesk
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.sxm.dualdesk.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/DualDesk.app/Contents/MacOS/DualDesk"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+schemes:
+  DualDesk:
+    build:
+      targets:
+        DualDesk: all
+        DualDeskTests: [test]
+    test:
+      targets: [DualDeskTests]
