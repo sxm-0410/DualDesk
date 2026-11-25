@@ -1,0 +1,11 @@
+{
+  "name": "dualdesk-viewer-test",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:viewer": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.1"
+  }
+}

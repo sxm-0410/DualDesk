@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>DualDesk mock host</title>
+</head>
+<body>
+  <canvas id="c" width="640" height="360"></canvas>
+  <script>
+  "use strict";
+  // Stand-in for the Mac app (docs/protocol.md): registers a code, then acts as the WebRTC
+  // offerer with a single sendonly video track taken from an animated canvas.
+  // Served by the test (page.route) from the pairing service's own origin, so the Origin
+  // check on /ws/host passes.
+  (function () {
+    const canvas = document.getElementById("c");
+    const ctx = canvas.getContext("2d");
+    let frame = 0;
+    setInterval(() => {
+      frame++;
+      ctx.fillStyle = `hsl(${(frame * 7) % 360} 70% 40%)`;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "#fff";
+      ctx.font = "48px sans-serif";
+      ctx.fillText(`frame ${frame}`, 40, 120);
+      ctx.fillRect((frame * 5) % canvas.width, 200, 60, 60);
+    }, 1000 / 30);
+
+    const stream = canvas.captureStream(30);
+    const ICE = { iceServers: [] };
+    const events = [];
+    const waiters = [];
+    let ws = null;
+    let pc = null;
+
+    function record(m) {
+      events.push(m);
+      for (let i = waiters.length - 1; i >= 0; i--) {
+        if (waiters[i].type === m.type) { waiters[i].resolve(m); waiters.splice(i, 1); }
+      }
+    }
+    const send = (m) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); };
+
+    async function startCall() {
+      pc = new RTCPeerConnection(ICE);
+      const [track] = stream.getVideoTracks();
+      pc.addTransceiver(track, { direction: "sendonly", streams: [stream] });
+      pc.onicecandidate = (e) => {
+        if (e.candidate) send({ type: "candidate", candidate: e.candidate.candidate, sdpMid: e.candidate.sdpMid, sdpMLineIndex: e.candidate.sdpMLineIndex });
+      };
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      send({ type: "offer", sdp: offer.sdp });
+    }
+
+    async function onMessage(m) {
+      record(m);
+      switch (m.type) {
+        case "viewer-joined": if (window.mock.autoOffer) await startCall(); break;
+        case "answer": if (pc) await pc.setRemoteDescription({ type: "answer", sdp: m.sdp }); break;
+        case "candidate":
+          if (pc) { try { await pc.addIceCandidate({ candidate: m.candidate, sdpMid: m.sdpMid, sdpMLineIndex: m.sdpMLineIndex }); } catch (_) { /* ignore */ } }
+          break;
+      }
+    }
+
+    window.mock = {
+      autoOffer: true,
+      events,
+      /** Opens /ws/host?code=... and resolves with the first message (registered or error). */
+      register(code) {
+        return new Promise((resolve, reject) => {
+          const proto = location.protocol === "https:" ? "wss:" : "ws:";
+          ws = new WebSocket(`${proto}//${location.host}/ws/host?code=${encodeURIComponent(code)}`);
+          ws.onmessage = (e) => {
+            let m; try { m = JSON.parse(e.data); } catch (_) { return; }
+            if (events.length === 0) resolve(m);
+            onMessage(m).catch((err) => record({ type: "mock-error", message: String(err) }));
+          };
+          ws.onerror = () => reject(new Error("host socket error"));
+          ws.onclose = () => record({ type: "mock-socket-closed" });
+        });
+      },
+      /** Resolves with the next (or an already received) message of this type. */
+      waitFor(type, ms = 15000) {
+        const hit = events.find((m) => m.type === type);
+        if (hit) return Promise.resolve(hit);
+        return new Promise((resolve, reject) => {
+          const w = { type, resolve };
+          waiters.push(w);
+          setTimeout(() => { const i = waiters.indexOf(w); if (i >= 0) { waiters.splice(i, 1); reject(new Error(`timeout waiting for ${type}`)); } }, ms);
+        });
+      },
+      connectionState: () => (pc ? pc.connectionState : "none"),
+      framesDrawn: () => frame,
+      /** The Mac stops sharing: close the peer connection and the signaling socket. */
+      disconnect() {
+        if (pc) { pc.close(); pc = null; }
+        if (ws) { ws.close(1000, "stop"); }
+      },
+    };
+  })();
+  </script>
+</body>
+</html>

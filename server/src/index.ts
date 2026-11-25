@@ -12,6 +12,13 @@ interface Env {
   ROOM: DurableObjectNamespace<Room>;
   LIMITER: DurableObjectNamespace<IpLimiter>;
   ASSETS: Fetcher;
+  /** Optional override, for local test runs only (`wrangler dev --var VIEWER_MAX_ATTEMPTS:100`). Unset in production. */
+  VIEWER_MAX_ATTEMPTS?: string;
+}
+
+function viewerMaxAttempts(env: Env): number {
+  const n = Number(env.VIEWER_MAX_ATTEMPTS);
+  return Number.isInteger(n) && n > 0 ? n : VIEWER_MAX_ATTEMPTS;
 }
 
 const HELLO_TIMEOUT_MS = 10_000;
@@ -53,7 +60,7 @@ export default {
     // One atomic, counted attempt per request, for both endpoints. Hosts get a wider budget
     // (a Mac registers a fresh code per pairing) but cannot probe codes at scale.
     const limiter = env.LIMITER.get(env.LIMITER.idFromName(`${isHost ? "h" : "v"}:${key}`));
-    const wait = await limiter.attempt(isHost ? HOST_MAX_ATTEMPTS : VIEWER_MAX_ATTEMPTS);
+    const wait = await limiter.attempt(isHost ? HOST_MAX_ATTEMPTS : viewerMaxAttempts(env));
     if (wait > 0) return rejectSocket({ type: "error", reason: "locked", retryAfter: wait });
 
     if (!isValidCode(code)) return rejectSocket({ type: "error", reason: isHost ? "bad_code" : "invalid_code" });
