@@ -25,3 +25,17 @@ npm run test:viewer        # same as: npx playwright test
 - Chromium runs with `--disable-features=WebRtcHideLocalIpsWithMdns,LocalNetworkAccessChecks`:
   ICE completes on loopback without STUN, and the routed page may open its WebSocket to 127.0.0.1.
 - Host registrations are limited to 20/min per IP; avoid large `--repeat-each` runs.
+
+## Native Mac host (optional)
+
+`tests/native-host.spec.ts` drives the real Mac app instead of the mock host. It is skipped unless
+`DUALDESK_NATIVE_APP` points at the built executable (see `../mac/README.md`):
+
+```sh
+DUALDESK_NATIVE_APP=/tmp/dd-stream/Build/Products/Release/DualDesk.app/Contents/MacOS/DualDesk npx playwright test
+```
+
+The app runs headless (`--stream-test --synthetic 1920x1080 --fps 60`) against the `viewer`
+project's `wrangler dev`. The test checks 1920x1080 live video, viewer fps above 20, H.264 from
+the VideoToolbox hardware encoder, a second viewer on the next code, and a clean stop on SIGTERM.
+It prints one `[native-host] {...}` line with the measured codec, fps, bitrate and app CPU.
