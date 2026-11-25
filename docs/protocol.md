@@ -33,7 +33,8 @@ Service -> Host:
 - `{type:"viewer-joined", viewer:{width,height,dpr,name}}` (code is now retired)
 - `{type:"code-expired"}` then socket closes (only if unused)
 - `{type:"peer-left"}` viewer disconnected
-- `{type:"error", reason}` reasons: `code_in_use`, `bad_code`
+- `{type:"error", reason, retryAfter?}` reasons: `code_in_use`, `bad_code`, `locked` (host registration limit; wait `retryAfter` seconds)
+- `{type:"code-expired"}` is also sent if a viewer joined but never sent `hello` within 10 s or left before sending it; the host should register a fresh code.
 
 Service -> Viewer:
 - `{type:"joined"}` host found; viewer should send `hello`
