@@ -12,24 +12,34 @@ xcodebuild -project DualDesk.xcodeproj -scheme DualDesk -destination 'platform=m
 
 ## Signing
 
-The app is currently ad-hoc signed (`CODE_SIGN_IDENTITY "-"`), App Sandbox off, hardened runtime off.
-Ad-hoc signatures change on every rebuild, so macOS will forget the Screen Recording permission.
-Before working on capture, switch to a stable Apple Development certificate (set `DEVELOPMENT_TEAM`,
-`CODE_SIGN_STYLE: Automatic`) so the permission survives rebuilds.
+Set up: `project.yml` signs with `CODE_SIGN_IDENTITY: "Apple Development"`, `CODE_SIGN_STYLE: Automatic`,
+`DEVELOPMENT_TEAM: LFFCQHYW9K` (App Sandbox off, hardened runtime off). Build with
+`-allowProvisioningUpdates` so Xcode can fetch or renew the development profile. TCC now keys the Screen
+Recording grant to the bundle ID and the certificate, so it survives rebuilds.
 
-As of Nov 26 this Mac has **no** code-signing identity (`security find-identity -v -p codesigning`
-prints `0 valid identities found`). To get one (free Apple ID is enough):
-
-1. Xcode > Settings > Accounts > `+` > Apple ID, sign in. A "Personal Team" appears.
-2. Select the team > Manage Certificates... > `+` > Apple Development.
-3. `security find-identity -v -p codesigning` now lists `Apple Development: <name> (<ID>)`. The team
-   ID is shown in Xcode's Accounts pane (10 characters).
-4. `project.yml` must then change (base settings): `CODE_SIGN_IDENTITY: "Apple Development"`,
-   `CODE_SIGN_STYLE: Automatic`, `DEVELOPMENT_TEAM: <team ID>`; run `xcodegen generate`.
-   Screen Recording grants then survive rebuilds (TCC keys them to the bundle ID + certificate
-   instead of the per-build hash).
+- The first signed build needs **one** Screen Recording re-grant (the earlier ad-hoc builds were a
+  different identity to macOS): System Settings > Privacy & Security > Screen & System Audio Recording,
+  remove the old DualDesk entry if it is there, add the new build and switch it on, relaunch.
+- If `security find-identity -v -p codesigning` lists the certificate as not valid ("unable to build
+  chain"), install Apple's **WWDR G3** intermediate (Apple Worldwide Developer Relations Certification
+  Authority, G3, from https://www.apple.com/certificateauthority/) into the login keychain.
 
 WebRTC: stasel/WebRTC pinned to 158.0.0.
+
+## App shell (`DualDesk/App/`, `DualDesk/UI/`)
+
+- Main window: status, viewer address, code, QR, Start/Stop, permission help, Mirror/Extend and the live
+  controls (Extend position/alignment/size/HiDPI, frame rate, quality, stats). Resizable (min 420x360,
+  opens at 480x640, never taller than the screen); the form scrolls.
+- Settings (Cmd-, or DualDesk > Settings...): Start at login, viewer address (Copy), and the remembered
+  sharing settings (mode, frame rate, quality, arrangement, size, HiDPI). They are the same values as
+  the main window's and apply live.
+- Menu bar item: icon only while stopped; the code while waiting, "Connecting", "Live" while streaming,
+  "Permission" when Screen Recording is missing. Menu: Start/Stop, Disconnect viewer, Mode, Show window,
+  Settings..., Quit.
+- Known limit: "Show DualDesk window" from another app's full-screen Space switches to the desktop Space
+  (macOS does this for every regular, Dock-icon app; only an accessory app without a Dock icon can show
+  a window over a full-screen app).
 
 ## Capture and streaming engine (`DualDesk/Streaming/`)
 
@@ -97,18 +107,51 @@ Decisions the code follows:
 
 ## Headless test mode
 
+> **Warning: a running `--stream-test` instance swallows a plain `open` of the app.** LaunchServices
+> treats the windowless harness as "the running DualDesk", so `open DualDesk.app`, a Finder double-click
+> or a Dock click goes to it. The harness forwards that request to a normal instance (it starts one), but
+> stop the harness first to be sure, or launch the app with `open -n`:
+> `pkill -TERM -f 'MacOS/DualDesk --stream-test'`
+
 ```sh
 DualDesk.app/Contents/MacOS/DualDesk --stream-test --service <baseURL> [--synthetic WxH] [--fps 30|60] [--bitrate Mbps] [--display ID]
     [--preset sharp|balanced|smooth] [--pattern bars|text] [--pattern-dump DIR] [--fit-viewer]
-    [--control-stdin] [--stats-interval seconds]
+    [--control-stdin] [--control-file PATH] [--stats-interval seconds]
+DualDesk.app/Contents/MacOS/DualDesk --stream-test --service <baseURL> --extend [--match-viewer | --size WxH]
+    [--placement left|right|above|below] [--alignment start|center|end] [--hidpi]
+    [--fps 30|60] [--bitrate Mbps] [--preset name] [--control-file PATH | --control-stdin]
 ```
 
 It prints `CODE=`, `STATE=`, `PAIRING=`, `SOURCE=` lines, `STATS=<json>` every second while
 streaming, and exits 0 on SIGTERM/SIGINT after stopping the engine. No window, no Dock icon, no
-virtual display, no permission request. Without `--synthetic` it captures the main display (or
+permission request. Without `--synthetic` it captures the main display (or
 `--display ID`). `--pattern text` streams the measurable text pattern (`--pattern-dump` writes its
 planes, `PATTERN=` prints frame checksums), `--fit-viewer` sizes synthetic frames for the viewer like
-a real display, `--control-stdin` applies `bitrate <Mbps>`, `fps <n>` and `preset <name>` lines live.
+a real display, `--control-stdin` applies `bitrate <Mbps>`, `fps <n>` and `preset <name>` lines live;
+`--control-file PATH` does the same for lines appended to a file.
+
+**Extend (`--extend`)** runs the app's own `AppModel` headless: the virtual display is created when a
+viewer joins (sized for it with `--match-viewer`, the default, or `--size 1280x720|1600x900|1920x1080|2560x1440`),
+arranged by `--placement`/`--alignment`, 2x backing with `--hidpi`, and removed when the viewer leaves,
+on `stop` and on exit (SIGTERM/SIGINT/SIGHUP). Saved app settings and login items are not touched.
+It needs Screen Recording (it captures the virtual display). Control lines (stdin or the control file,
+one per line):
+
+| Line | Effect |
+| --- | --- |
+| `mode mirror` / `mode extend` | switch mode live (Mirror removes the virtual display) |
+| `placement left\|right\|above\|below`, `alignment start\|center\|end` | re-arrange live |
+| `size WxH` / `size match` | preset size or "Match viewer screen" |
+| `hidpi on\|off` | 2x backing |
+| `bitrate <Mbps>`, `fps 30\|60`, `preset sharp\|balanced\|smooth` | stream settings, live |
+| `disconnect` | end the viewer's session, keep sharing (fresh code) |
+| `stop` / `start` | stop sharing (display removed) / start again |
+| `report` | print `DISPLAY=`/`DISPLAYS=` again |
+
+Extra output lines: `APP=extend ...` (start settings), `VIEWER=<name> WxH dpr=` / `VIEWER=none`,
+`PLAN=WxH hiDPI= note=`, `DISPLAY=id=<id> origin=(x,y) size=WxHpt pixels=WxH ... hiDPI=` or `DISPLAY=none`,
+`DISPLAYS=<n> <id>(built-in|virtual|other)@x,y,WxH ...`, `DISPLAY_ERROR=<text>`, and
+`CONTROL=ok(<line>) ...` / `CONTROL=error(<line>)` once a control line has been applied.
 
 Picture quality is measured by `viewer-test/tests/quality.spec.ts` (also gated by
 `DUALDESK_NATIVE_APP`): PSNR, SSIM and text-region error of the text pattern at 1:1 for 4, 8, 12, 20
@@ -130,8 +173,8 @@ Automated tests use the synthetic source because Screen Recording cannot be gran
 TCC grants the permission to the *responsible* app: run the executable from a terminal and macOS
 checks the terminal app; launch it with `open` and macOS checks DualDesk. These steps use `open`.
 
-1. Build once and copy it somewhere stable (an ad-hoc signed app loses the grant on every rebuild
-   until a stable certificate is set up, see Signing):
+1. Build once and copy it somewhere stable (signed builds keep the grant across rebuilds, see
+   Signing; a stable path still makes the System Settings entry easy to find):
    ```sh
    cd mac && xcodegen generate
    xcodebuild -project DualDesk.xcodeproj -scheme DualDesk -configuration Release -destination 'platform=macOS' -derivedDataPath /tmp/dd-stream build
@@ -144,6 +187,7 @@ checks the terminal app; launch it with `open` and macOS checks DualDesk. These 
      `~/Applications/DualDesk.app`, switch it on.
 3. Start the stream against the deployed service, with stdout in a file:
    ```sh
+   pkill -TERM -f 'MacOS/DualDesk --stream-test'   # an older harness would swallow the launch
    open -n ~/Applications/DualDesk.app --stdout /tmp/dualdesk.out --stderr /tmp/dualdesk.err \
      --args --stream-test --service https://dualdesk.sxm-labs.workers.dev
    tail -f /tmp/dualdesk.out
@@ -159,3 +203,21 @@ checks the terminal app; launch it with `open` and macOS checks DualDesk. These 
    Closing the tab prints `STATE=waitingForViewer`; the newest `CODE=` line is the next code.
 5. Stop: `pkill -TERM -f 'MacOS/DualDesk --stream-test'` (prints `STATE=idle` and `EXIT=0`; the
    viewer shows "The Mac stopped sharing.").
+
+## Manual test: Extend on a second device
+
+1. Build and copy as in step 1 above; Screen Recording granted (step 2).
+2. Stop any harness (`pkill -TERM -f 'MacOS/DualDesk --stream-test'`), then either
+   - the app: `open -n ~/Applications/DualDesk.app`, choose **Extend** in the main window; or
+   - headless: `open -n ~/Applications/DualDesk.app --stdout /tmp/dualdesk.out --args --stream-test
+     --service https://dualdesk.sxm-labs.workers.dev --extend --control-file /tmp/dd.ctl` and
+     `tail -f /tmp/dualdesk.out`.
+3. On the other device open the viewer address, type the code, Connect. Expected: macOS gains a
+   "DualDesk" display (System Settings > Displays; `DISPLAY=id=...` in the output) sized for the
+   viewer, placed to the right and centred; the viewer shows an empty desktop. Drag a window onto it.
+4. Change Position/Alignment (or `echo "placement left" >> /tmp/dd.ctl`): the display moves, the viewer
+   stays connected. Change Size or HiDPI (`size 1920x1080`, `hidpi on`): the stream restarts within
+   about a second at the new size, without re-pairing.
+5. Close the viewer tab: the display goes away after about 1 s (`DISPLAY=none`) and windows that were on
+   it move back to the built-in display. Stop (`stop` or the Stop button) and quit also remove it.
+6. Check `system_profiler SPDisplaysDataType` lists only the built-in display afterwards.

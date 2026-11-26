@@ -279,9 +279,17 @@ final class StreamEngineTests: XCTestCase {
     func testIceFailureTearsDownAndIgnoresLateMessages() async {
         let engine = makeEngine()
         await connect(engine)
+        await until("second code") { pairing.code == "222222" }
         sessions[0].onConnectionState?(.failed)
         XCTAssertEqual(engine.state, .waitingForViewer)
         XCTAssertTrue(sessions[0].closed)
+        // The viewer's signaling socket is closed too; the next code stays registered.
+        XCTAssertTrue(svc.opened[0].isClosed)
+        XCTAssertNil(pairing.viewer)
+        XCTAssertEqual(pairing.state, .waiting)
+        XCTAssertEqual(pairing.code, "222222")
+        XCTAssertFalse(svc.opened[1].isClosed)
+        XCTAssertEqual(svc.opened.count, 2)
         svc.opened[0].push(answerJSON)
         svc.opened[0].push(candidateJSON(1))
         try? await Task.sleep(nanoseconds: 50_000_000)
@@ -289,6 +297,31 @@ final class StreamEngineTests: XCTestCase {
         XCTAssertEqual(engine.state, .waitingForViewer)
         sessions[0].onConnectionState?(.connected) // stale session: ignored
         XCTAssertEqual(engine.state, .waitingForViewer)
+        engine.stop()
+    }
+
+    func testIceFailureOfAReplacedSessionLeavesTheNewViewersSocketOpen() async {
+        let engine = makeEngine()
+        await connect(engine)
+        await until("second code") { pairing.code == "222222" }
+        let oldSession = sessions[0]
+        svc.opened[1].push(viewerJoined)
+        // PairingClient already switched to the new viewer; the stale session's failure must not
+        // close the new viewer's socket, whether or not the engine has handled the join yet.
+        await until("pairing switched") { pairing.sessionGeneration == 2 }
+        oldSession.onConnectionState?(.failed)
+        XCTAssertFalse(svc.opened[1].isClosed)
+        await until("new session") { sessions.count == 2 && engine.state == .connecting }
+        XCTAssertFalse(svc.opened[1].isClosed)
+        XCTAssertNotNil(pairing.viewer)
+
+        // The new session's own failure closes its socket and keeps the next code.
+        await until("third code") { pairing.code == "333333" }
+        sessions[1].onConnectionState?(.failed)
+        XCTAssertTrue(svc.opened[1].isClosed)
+        XCTAssertEqual(engine.state, .waitingForViewer)
+        XCTAssertEqual(pairing.code, "333333")
+        XCTAssertFalse(svc.opened[2].isClosed)
         engine.stop()
     }
 

@@ -61,6 +61,10 @@ final class PairingClient: ObservableObject {
     @Published private(set) var expiresAt: Date?
     /// The connected viewer, if any.
     @Published private(set) var viewer: ViewerInfo?
+    /// How many viewers have joined so far: incremented for each viewer-joined, just before its
+    /// `.viewerJoined` event is emitted. The N-th `.viewerJoined` event belongs to generation N, so a
+    /// consumer can tell whether the active session is still the one it is handling.
+    private(set) var sessionGeneration = 0
 
     /// Incoming signaling events. Single consumer; lives as long as the client (stop() does not finish it).
     nonisolated let events: AsyncStream<SignalingEvent>
@@ -137,6 +141,16 @@ final class PairingClient: ObservableObject {
         code = nil
         expiresAt = nil
         setRegistration(.idle)
+    }
+
+    /// Close the active viewer session's socket (the service then tells the viewer `peer-left`),
+    /// for example after the peer connection failed. Emits `.peerLeft` like any session end. The
+    /// registered next code, its socket and the registration loop are untouched, so the next viewer
+    /// can pair right away. With `generation`, only closes if the active session is still that one
+    /// (a newer viewer that already replaced it is left alone). No-op without an active session.
+    func closeViewerSession(generation: Int? = nil) {
+        guard let s = session, generation == nil || generation == sessionGeneration else { return }
+        endSession(s)
     }
 
     /// Send the host's SDP offer to the paired viewer.
@@ -289,6 +303,7 @@ final class PairingClient: ObservableObject {
             code = nil
             expiresAt = nil
             failures = 0
+            sessionGeneration += 1
             continuation.yield(.viewerJoined(info))
             setRegistration(.registering)
             scheduleRegistration(after: 0) // open the next code right away

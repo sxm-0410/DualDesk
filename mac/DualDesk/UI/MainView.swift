@@ -1,9 +1,15 @@
 import SwiftUI
 
-/// The main window: pairing code, permission, mode, arrangement, resolution, stream settings.
-/// Functional layout only; no visual polish yet.
+/// The main window: status, pairing code, QR, permission, mode and the live controls (Extend
+/// arrangement and size, frame rate, quality, stats). Persistent preferences that are not needed
+/// while sharing (Start at login, ...) live in the Settings window (`SettingsView`, Cmd-,).
+/// The window is resizable; the form scrolls when it is taller than the window, so every control
+/// stays reachable on a small screen.
 struct MainView: View {
     static let windowID = "main"
+    /// Initial size; the window can be resized between `minSize` and the screen.
+    static let defaultSize = CGSize(width: 480, height: 640)
+    static let minSize = CGSize(width: 420, height: 360)
     @ObservedObject var model: AppModel
 
     var body: some View {
@@ -14,15 +20,13 @@ struct MainView: View {
             }
             ModeSection(model: model)
             if model.settings.mode == .extend {
-                ArrangementSection(model: model)
-                ResolutionSection(model: model)
+                ExtendSection(model: model)
             }
             StreamSection(model: model)
-            GeneralSection(model: model)
         }
         .formStyle(.grouped)
-        .frame(width: 480)
-        .frame(minHeight: 500)
+        .frame(minWidth: Self.minSize.width, idealWidth: Self.defaultSize.width, maxWidth: .infinity,
+               minHeight: Self.minSize.height, idealHeight: Self.defaultSize.height, maxHeight: .infinity)
     }
 }
 
@@ -108,11 +112,12 @@ private struct ModeSection: View {
     }
 }
 
-private struct ArrangementSection: View {
+/// Extend only: where the virtual display sits and how big it is, in one section.
+private struct ExtendSection: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        Section("Arrangement") {
+        Section("Extended display") {
             Picker("Position", selection: $model.settings.placement) {
                 ForEach(DisplayPlacement.allCases, id: \.self) { Text($0.rawValue.capitalized).tag($0) }
             }
@@ -127,29 +132,29 @@ private struct ArrangementSection: View {
                 anchor: model.anchorDisplaySize,
                 display: CGSize(width: model.resolutionPlan.width, height: model.resolutionPlan.height),
                 arrangement: model.settings.arrangement)
-                .frame(height: 120)
+                .frame(height: 90)
+            ResolutionControls(model: model)
         }
     }
 }
 
-private struct ResolutionSection: View {
+/// Size picker, HiDPI and the resulting virtual display size (main window and Settings).
+struct ResolutionControls: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        Section("Resolution") {
-            Picker("Size", selection: $model.settings.resolution) {
-                Text("Match viewer screen").tag(ResolutionChoice.matchViewer)
-                ForEach(ResolutionPreset.allCases, id: \.self) { Text($0.label).tag(ResolutionChoice.preset($0)) }
-            }
-            Toggle("HiDPI (2x backing)", isOn: $model.settings.hiDPI)
-            let plan = model.resolutionPlan
-            Text(model.viewer == nil && model.settings.resolution == .matchViewer
-                 ? "Sized for the viewer when it connects."
-                 : "Virtual display: \(plan.width) x \(plan.height)\(plan.hiDPI ? " (HiDPI, \(plan.width * 2) x \(plan.height * 2) pixels)" : "")")
-                .font(.caption)
-            if let note = plan.note {
-                Text(note).font(.caption).foregroundStyle(.orange)
-            }
+        Picker("Size", selection: $model.settings.resolution) {
+            Text("Match viewer screen").tag(ResolutionChoice.matchViewer)
+            ForEach(ResolutionPreset.allCases, id: \.self) { Text($0.label).tag(ResolutionChoice.preset($0)) }
+        }
+        Toggle("HiDPI (2x backing)", isOn: $model.settings.hiDPI)
+        let plan = model.resolutionPlan
+        Text(model.viewer == nil && model.settings.resolution == .matchViewer
+             ? "Sized for the viewer when it connects."
+             : "Virtual display: \(plan.width) x \(plan.height)\(plan.hiDPI ? " (HiDPI, \(plan.width * 2) x \(plan.height * 2) pixels)" : "")")
+            .font(.caption)
+        if let note = plan.note {
+            Text(note).font(.caption).foregroundStyle(.orange)
         }
     }
 }
@@ -159,13 +164,7 @@ private struct StreamSection: View {
 
     var body: some View {
         Section("Stream") {
-            Picker("Frame rate", selection: $model.settings.frameRate) {
-                ForEach(StreamSettings.supportedFrameRates, id: \.self) { Text("\($0) fps").tag($0) }
-            }
-            .pickerStyle(.segmented)
-            LabeledContent("Quality: \(StreamSettings.format(model.settings.bitrateMbps)) Mbps") {
-                Slider(value: $model.settings.bitrateMbps, in: StreamSettings.bitrateRangeMbps, step: 1)
-            }
+            StreamControls(model: model)
             let lines = StatsText.lines(model.stats)
             if lines.isEmpty {
                 Text("Live stats appear while a viewer is connected.").font(.caption).foregroundStyle(.secondary)
@@ -179,15 +178,17 @@ private struct StreamSection: View {
     }
 }
 
-private struct GeneralSection: View {
+/// Frame rate and quality (main window and Settings); applied live and remembered.
+struct StreamControls: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        Section("General") {
-            Toggle("Start at login", isOn: Binding(get: { model.startAtLogin }, set: { model.setStartAtLogin($0) }))
-            if let message = model.loginItemMessage {
-                Text(message).font(.caption).foregroundStyle(.secondary)
-            }
+        Picker("Frame rate", selection: $model.settings.frameRate) {
+            ForEach(StreamSettings.supportedFrameRates, id: \.self) { Text("\($0) fps").tag($0) }
+        }
+        .pickerStyle(.segmented)
+        LabeledContent("Quality: \(StreamSettings.format(model.settings.bitrateMbps)) Mbps") {
+            Slider(value: $model.settings.bitrateMbps, in: StreamSettings.bitrateRangeMbps, step: 1)
         }
     }
 }

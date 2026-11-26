@@ -67,11 +67,32 @@ enum MainWindow {
 
     private static func bringToFront(_ window: NSWindow) {
         // Show on the Space the user is looking at, not on the one the window was last on.
+        // Not over another app's full-screen Space: macOS switches a regular (Dock) app's
+        // activation to a desktop Space; only an accessory app can show a window there.
         window.collectionBehavior.insert(.moveToActiveSpace)
         if window.isMiniaturized { window.deminiaturize(nil) }
         // A saved frame can point at a display that is gone (e.g. the Extend virtual display).
         if window.screen == nil { window.center() }
+        fitToScreen(window)
         window.makeKeyAndOrderFront(nil)
+    }
+
+    /// Never taller or wider than the screen's usable area (a restored frame can be from a larger
+    /// display); the form scrolls instead.
+    static func fitToScreen(_ window: NSWindow) {
+        guard let visible = (window.screen ?? NSScreen.main)?.visibleFrame else { return }
+        let fitted = fittedFrame(window.frame, in: visible)
+        if fitted != window.frame { window.setFrame(fitted, display: true) }
+    }
+
+    /// `frame` shrunk to fit `visible` and moved inside it (pure, unit tested).
+    nonisolated static func fittedFrame(_ frame: CGRect, in visible: CGRect) -> CGRect {
+        var f = frame
+        f.size.width = min(f.width, visible.width)
+        f.size.height = min(f.height, visible.height)
+        f.origin.x = min(max(f.minX, visible.minX), visible.maxX - f.width)
+        f.origin.y = min(max(f.minY, visible.minY), visible.maxY - f.height)
+        return f
     }
 
     private static func activate() {

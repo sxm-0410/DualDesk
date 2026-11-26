@@ -56,4 +56,41 @@ final class MainWindowTests: XCTestCase {
         let delegate = (NSApp.delegate as? ShellAppDelegate) ?? ShellAppDelegate()
         XCTAssertFalse(delegate.applicationShouldTerminateAfterLastWindowClosed(NSApp))
     }
+
+    func testFittedFrameShrinksAndMovesIntoTheVisibleArea() {
+        let visible = CGRect(x: 0, y: 25, width: 1440, height: 850) // 13" MacBook Air, menu bar + Dock
+        let fits = CGRect(x: 100, y: 100, width: 480, height: 640)
+        XCTAssertEqual(MainWindow.fittedFrame(fits, in: visible), fits)
+        let tall = CGRect(x: 100, y: -200, width: 480, height: 1300)
+        XCTAssertEqual(MainWindow.fittedFrame(tall, in: visible), CGRect(x: 100, y: 25, width: 480, height: 850))
+        let off = CGRect(x: 1300, y: 600, width: 480, height: 640)
+        XCTAssertEqual(MainWindow.fittedFrame(off, in: visible), CGRect(x: 960, y: 235, width: 480, height: 640))
+    }
+
+    func testDefaultAndMinimumSizesFitA13InchScreen() {
+        XCTAssertLessThanOrEqual(MainView.defaultSize.height, 850)
+        XCTAssertLessThanOrEqual(MainView.minSize.height, MainView.defaultSize.height)
+        XCTAssertLessThanOrEqual(MainView.minSize.width, MainView.defaultSize.width)
+    }
+
+    func testLiveMainWindowIsResizableAndFitsTheScreen() async throws {
+        let window = try await liveMainWindow()
+        XCTAssertTrue(window.styleMask.contains(.resizable))
+        MainWindow.show()
+        if let visible = window.screen?.visibleFrame {
+            XCTAssertLessThanOrEqual(window.frame.height, visible.height)
+        }
+    }
+
+    func testMenuBarTitleIsShortAndEmptyWhileStopped() {
+        let viewer = ViewerInfo(width: 1920, height: 1080, dpr: 1, name: "Windows")
+        XCTAssertNil(MenuBarTitle.text(isRunning: false, stream: .idle, viewer: nil, code: nil))
+        XCTAssertNil(MenuBarTitle.text(isRunning: true, stream: .waitingForViewer, viewer: nil, code: nil))
+        XCTAssertEqual(MenuBarTitle.text(isRunning: true, stream: .waitingForViewer, viewer: nil, code: "123456"), "123456")
+        XCTAssertEqual(MenuBarTitle.text(isRunning: true, stream: .connecting, viewer: viewer, code: "123456"), "Connecting")
+        XCTAssertEqual(MenuBarTitle.text(isRunning: true, stream: .streaming(codec: "H264", fps: 60, bitrateMbps: 20),
+                                         viewer: viewer, code: "123456"), "Live")
+        XCTAssertEqual(MenuBarTitle.text(isRunning: false, stream: .needsScreenRecordingPermission, viewer: nil, code: nil),
+                       "Permission")
+    }
 }

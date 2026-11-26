@@ -1,10 +1,10 @@
 import SwiftUI
 
-/// The main window and the menu bar item (F13).
+/// The main window, the Settings window and the menu bar item (F13).
 ///
 /// The main window always opens on launch (ShellAppDelegate makes sure of it, also when macOS
-/// state restoration remembered it as closed), reopens on a Dock click, from the menu bar item and
-/// with Settings... (Cmd-,), and comes to the front on the current Space.
+/// state restoration remembered it as closed), reopens on a Dock click and from the menu bar item,
+/// and comes to the front on the current Space. Settings... (Cmd-,) opens the Settings scene.
 struct ShellScenes: Scene {
     @ObservedObject var model: AppModel
 
@@ -13,23 +13,55 @@ struct ShellScenes: Scene {
             MainView(model: model)
                 .registersMainWindowOpener()
         }
-        .windowResizability(.contentSize)
-        .commands {
-            // The main window holds every setting: Cmd-, brings it up instead of a second window.
-            CommandGroup(replacing: .appSettings) {
-                Button("Settings...") { MainWindow.show() }
-                    .keyboardShortcut(",", modifiers: .command)
-            }
+        .defaultSize(width: MainView.defaultSize.width, height: MainView.defaultSize.height)
+        // Resizable down to the view's minimum size; the form scrolls (fits a 13" screen).
+        .windowResizability(.contentMinSize)
+
+        Settings {
+            SettingsView(model: model)
         }
 
         MenuBarExtra {
             MenuBarContent(model: model)
         } label: {
             // Created at launch: registers openWindow so the closed main window can be reopened.
-            Image(systemName: model.isRunning ? "display.2" : "display")
-                .accessibilityLabel("DualDesk")
-                .registersMainWindowOpener()
+            // Icon only while stopped; a short text (code, Connecting, Live) while sharing.
+            HStack(spacing: 4) {
+                Image(systemName: model.isRunning ? "display.2" : "display")
+                if let title = MenuBarTitle.text(isRunning: model.isRunning, stream: model.streamState,
+                                                 viewer: model.viewer, code: model.code) {
+                    Text(title).monospacedDigit()
+                }
+            }
+            .accessibilityLabel("DualDesk")
+            .registersMainWindowOpener()
         }
+    }
+}
+
+/// Opens the Settings window from the menu bar item, in front (`SettingsLink` does not activate
+/// the app, so the window could open behind the frontmost app).
+private struct SettingsMenuButton: View {
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        Button("Settings...") {
+            NSApp.activate(ignoringOtherApps: true)
+            openSettings()
+        }
+        .keyboardShortcut(",", modifiers: .command)
+    }
+}
+
+/// The short text next to the menu bar icon (pure, unit tested). nil (icon only) while stopped,
+/// so the item stays narrow when idle.
+enum MenuBarTitle {
+    static func text(isRunning: Bool, stream: StreamState, viewer: ViewerInfo?, code: String?) -> String? {
+        if stream == .needsScreenRecordingPermission { return "Permission" }
+        guard isRunning else { return nil }
+        if case .streaming = stream { return "Live" }
+        if viewer != nil { return "Connecting" }
+        return code // nil while a code is being registered
     }
 }
 
@@ -53,6 +85,7 @@ struct MenuBarContent: View {
         Divider()
         Button("Show DualDesk window") { MainWindow.show() }
             .registersMainWindowOpener()
+        SettingsMenuButton()
         Button("Quit DualDesk") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
     }

@@ -3,6 +3,7 @@
 (function () {
   const $ = (id) => document.getElementById(id);
   const ICE = { iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }] };
+  const CANNOT_CONNECT = "Cannot connect. Join the same Wi-Fi as your Mac.";
   const REASONS = {
     invalid_code: "That code is not valid. Check the code on your Mac.",
     locked: "Too many wrong tries. Wait and try again.",
@@ -44,7 +45,11 @@
       case "candidate":
         if (pc) { try { await pc.addIceCandidate({ candidate: m.candidate, sdpMid: m.sdpMid, sdpMLineIndex: m.sdpMLineIndex }); } catch (_) { /* late candidate */ } }
         break;
-      case "peer-left": setStatus("The Mac stopped sharing."); teardown(); break;
+      case "peer-left":
+        // After an ICE failure the Mac closes the session too: keep saying why it ended.
+        setStatus(pc && (pc.connectionState === "failed" || pc.connectionState === "disconnected") ? CANNOT_CONNECT : "The Mac stopped sharing.");
+        teardown();
+        break;
       case "error":
         setStatus(m.reason === "locked" ? `${REASONS.locked} (${m.retryAfter}s)` : (Object.prototype.hasOwnProperty.call(REASONS, m.reason) && REASONS[m.reason]) || "Connection error.");
         break;
@@ -66,7 +71,8 @@
       if (e.candidate) send({ type: "candidate", candidate: e.candidate.candidate, sdpMid: e.candidate.sdpMid, sdpMLineIndex: e.candidate.sdpMLineIndex });
     };
     pc.onconnectionstatechange = () => {
-      if (pc && (pc.connectionState === "failed")) setStatus("Cannot connect. Join the same Wi-Fi as your Mac.");
+      // Back to the code entry with the reason; closing the socket ends the session on the Mac too.
+      if (pc && pc.connectionState === "failed") { setStatus(CANNOT_CONNECT); teardown(); }
     };
     await pc.setRemoteDescription({ type: "offer", sdp: m.sdp });
     const answer = await pc.createAnswer();
@@ -117,7 +123,25 @@
   };
   $("code").addEventListener("keydown", (e) => { if (e.key === "Enter") $("go").click(); });
   $("code").addEventListener("input", (e) => { e.target.value = e.target.value.replace(/\D/g, "").slice(0, 6); });
-  $("fs").onclick = () => { const v = document.documentElement; (document.fullscreenElement ? document.exitFullscreen() : v.requestFullscreen()).catch(() => {}); };
+  // Full screen: the standard API on the page where it exists (desktop, Android, iPad); else the
+  // video element's own WebKit full screen (iPhone Safari has no element full screen); else no button.
+  const video = $("screen");
+  const fsStandard = typeof document.documentElement.requestFullscreen === "function";
+  const fsVideo = !fsStandard && (typeof video.webkitEnterFullscreen === "function" || typeof video.webkitRequestFullscreen === "function");
+  if (!fsStandard && !fsVideo) $("fs").hidden = true;
+  $("fs").onclick = () => {
+    try {
+      if (fsStandard) {
+        Promise.resolve(document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(() => {});
+      } else if (typeof video.webkitEnterFullscreen === "function") {
+        video.webkitEnterFullscreen();
+      } else if (typeof video.webkitRequestFullscreen === "function") {
+        video.webkitRequestFullscreen();
+      }
+    } catch (_) { /* not allowed right now */ }
+  };
+  // iOS may pause the video when its native full screen ends; keep it playing.
+  video.addEventListener("webkitendfullscreen", () => { if (live) video.play().catch(() => {}); });
   $("st").onclick = () => document.body.classList.toggle("stats");
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && live && !wakeLock) acquireWakeLock(); });
 

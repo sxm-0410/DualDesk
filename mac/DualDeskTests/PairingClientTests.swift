@@ -242,6 +242,46 @@ final class PairingClientTests: XCTestCase {
         XCTAssertTrue(svc.opened.allSatisfy(\.isClosed))
     }
 
+    func testCloseViewerSessionClosesOnlyTheSessionSocketAndKeepsTheNextCode() async {
+        let svc = FakeService()
+        let client = makeClient(svc, codes: ["111111", "222222", "333333"])
+        let events = collect(client)
+        client.start()
+        await until("waiting") { client.state == .waiting }
+        client.closeViewerSession() // no session: no-op
+        XCTAssertFalse(svc.opened[0].isClosed)
+        XCTAssertEqual(client.sessionGeneration, 0)
+
+        svc.opened[0].push(#"{"type":"viewer-joined","viewer":{"width":1,"height":1,"dpr":1,"name":"A"}}"#)
+        await until("second code") { client.code == "222222" && client.state == .paired(ViewerInfo(width: 1, height: 1, dpr: 1, name: "A")) }
+        XCTAssertEqual(client.sessionGeneration, 1)
+
+        client.closeViewerSession(generation: 2) // not the active session: ignored
+        XCTAssertFalse(svc.opened[0].isClosed)
+        XCTAssertNotNil(client.viewer)
+
+        client.closeViewerSession(generation: 1)
+        XCTAssertTrue(svc.opened[0].isClosed)
+        XCTAssertNil(client.viewer)
+        XCTAssertEqual(client.state, .waiting)
+        XCTAssertEqual(client.code, "222222", "the next code stays registered")
+        XCTAssertFalse(svc.opened[1].isClosed)
+        await until("peer-left") { events.items.count == 2 }
+        XCTAssertEqual(events.items.last, .peerLeft)
+        do { try await client.send(offer: "x"); XCTFail("should throw") } catch {
+            XCTAssertEqual(error as? SignalingSendError, .notPaired)
+        }
+
+        // The pairing machine carries on: the next viewer pairs on the next code.
+        svc.opened[1].push(#"{"type":"viewer-joined","viewer":{"width":2,"height":2,"dpr":1,"name":"B"}}"#)
+        await until("third code") { client.code == "333333" && client.viewer?.name == "B" }
+        XCTAssertEqual(client.sessionGeneration, 2)
+        XCTAssertEqual(svc.opened.count, 3)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(events.items.count, 3, "closing emits exactly one peer-left")
+        client.stop()
+    }
+
     func testCodeExpiredReRegisters() async {
         let svc = FakeService()
         let client = makeClient(svc, codes: ["111111", "222222"])

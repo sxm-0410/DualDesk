@@ -13,7 +13,8 @@ import WebRTC
 /// - `.answer`: set as the remote description; candidates that arrived earlier are applied after it.
 /// - `.candidate`: added (PairingClient already drops candidates with a null sdpMid).
 /// - `.peerLeft`, or ICE failure: the session is torn down; pairing keeps its next code registered,
-///   so the engine is immediately ready for the next viewer.
+///   so the engine is immediately ready for the next viewer. On ICE failure the engine also closes
+///   the viewer's signaling socket (`PairingClient.closeViewerSession`), so the viewer is told.
 /// Anything else the viewer might send never reaches the engine: PairingClient only decodes
 /// answer and candidate messages on the session socket.
 ///
@@ -65,6 +66,9 @@ final class StreamEngine: ObservableObject {
     private var running = false
     private var active: ActiveSession?
     private var nextSessionID = 0
+    /// `.viewerJoined` events received so far; equals `PairingClient.sessionGeneration` of the
+    /// session each event opened.
+    private var viewersJoined = 0
     private var eventTask: Task<Void, Never>?
     private let captureOps = SerialTaskQueue()
     private let outbox = SerialTaskQueue()
@@ -73,6 +77,8 @@ final class StreamEngine: ObservableObject {
     private final class ActiveSession {
         let id: Int
         let session: StreamSession
+        /// The PairingClient session (generation) this peer connection belongs to.
+        var pairingGeneration = 0
         var capturer: VideoCapturing?
         /// The viewer's screen in device pixels; display capture is fitted into it.
         var viewerBox: PixelSize?
@@ -220,9 +226,10 @@ final class StreamEngine: ObservableObject {
     // MARK: - Signaling events
 
     private func handle(_ event: SignalingEvent) async {
+        if case .viewerJoined = event { viewersJoined += 1 } // counted even while stopped
         guard running else { return }
         switch event {
-        case .viewerJoined(let info): await beginSession(for: info)
+        case .viewerJoined(let info): await beginSession(for: info, generation: viewersJoined)
         case .answer(let sdp): await applyAnswer(sdp)
         case .candidate(let candidate): await addRemoteCandidate(candidate)
         case .peerLeft:
@@ -232,7 +239,7 @@ final class StreamEngine: ObservableObject {
         }
     }
 
-    private func beginSession(for info: ViewerInfo) async {
+    private func beginSession(for info: ViewerInfo, generation: Int) async {
         endSession() // F10: one viewer at a time
         guard let source else { return }
         if source.needsScreenRecording, !deps.screenRecordingGranted() {
@@ -249,6 +256,7 @@ final class StreamEngine: ObservableObject {
             return
         }
         let a = ActiveSession(id: id, session: session)
+        a.pairingGeneration = generation
         a.viewerBox = CaptureGeometry.viewerPixelBox(info)
         active = a
         viewer = info
@@ -324,7 +332,11 @@ final class StreamEngine: ObservableObject {
             refreshStreamingState()
         case .failed:
             Self.log.error("ICE failed for session \(id); waiting for the next viewer")
+            let generation = a.pairingGeneration
             endSession()
+            // Close the viewer's signaling socket too (it would otherwise stay open); the next code
+            // stays registered. The resulting .peerLeft finds no session and is ignored.
+            pairing.closeViewerSession(generation: generation)
             if running { state = .waitingForViewer }
         case .new, .connecting, .disconnected, .closed:
             break // disconnected is transient: WebRTC moves to failed if it does not recover

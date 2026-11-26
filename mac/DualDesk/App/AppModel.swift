@@ -90,7 +90,9 @@ final class AppModel: ObservableObject {
     /// arrives a few milliseconds after the old one is reported gone (the engine publishes the
     /// old viewer's end first); without this the display, and the windows the user put on it,
     /// would be removed and re-created (with a new display ID) instead of simply resized.
-    static let defaultViewerLeaveGrace: TimeInterval = 1.0
+    /// `nonisolated`: it is the default argument of the (main-actor) initializer, and default
+    /// arguments are evaluated in a nonisolated context. An immutable `TimeInterval` is safe to share.
+    nonisolated static let defaultViewerLeaveGrace: TimeInterval = 1.0
 
     private static let log = Logger(subsystem: "com.sxm.dualdesk", category: "app")
 
