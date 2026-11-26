@@ -16,6 +16,7 @@ struct SettingsView: View {
                 if let message = model.loginItemMessage {
                     Text(message).font(.caption).foregroundStyle(.secondary)
                 }
+                Toggle("Show menu bar icon", isOn: $model.settings.showMenuBarIcon)
                 LabeledContent("Viewer address") {
                     HStack {
                         Text(ViewerLink.displayAddress(model.viewerAddress)).textSelection(.enabled)
@@ -46,6 +47,8 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+        // Another live opener while the main window is closed and the menu bar item is hidden.
+        .registersMainWindowOpener()
         .frame(width: 460, height: 560) // the form scrolls if it ever needs more
     }
 }

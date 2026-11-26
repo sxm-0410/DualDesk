@@ -59,6 +59,8 @@ struct AppSettings: Equatable, Codable {
     var hiDPI: Bool = false
     var frameRate: Int = StreamSettings.defaultFrameRate
     var bitrateMbps: Double = StreamSettings.defaultBitrateMbps
+    /// The menu bar item is a convenience; DualDesk stays a regular Dock app either way.
+    var showMenuBarIcon: Bool = true
 
     var arrangement: DisplayArrangement { DisplayArrangement(placement: placement, alignment: alignment) }
 
@@ -77,7 +79,7 @@ struct AppSettings: Equatable, Codable {
     // Tolerant decoding: a missing or unknown field falls back to its default instead of losing
     // every other remembered setting.
     private enum CodingKeys: String, CodingKey {
-        case mode, placement, alignment, resolution, hiDPI, frameRate, bitrateMbps
+        case mode, placement, alignment, resolution, hiDPI, frameRate, bitrateMbps, showMenuBarIcon
     }
 
     init(from decoder: Decoder) throws {
@@ -90,6 +92,7 @@ struct AppSettings: Equatable, Codable {
         hiDPI = (try? c.decode(Bool.self, forKey: .hiDPI)) ?? d.hiDPI
         frameRate = (try? c.decode(Int.self, forKey: .frameRate)) ?? d.frameRate
         bitrateMbps = (try? c.decode(Double.self, forKey: .bitrateMbps)) ?? d.bitrateMbps
+        showMenuBarIcon = (try? c.decode(Bool.self, forKey: .showMenuBarIcon)) ?? d.showMenuBarIcon
     }
 }
 
@@ -99,6 +102,28 @@ struct SettingsStore {
     let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
+
+    /// Launch-only override for manual and scripted checks of a Debug build:
+    /// `--settings-suite <name>` keeps the settings in that UserDefaults suite instead of the
+    /// app's own domain (which the installed app shares). Ignored in Release builds.
+    static let suiteArgument = "--settings-suite"
+
+    /// The suite named by `--settings-suite <name>`, if any (pure, unit tested).
+    static func overrideSuiteName(arguments: [String]) -> String? {
+        guard let i = arguments.firstIndex(of: suiteArgument), i + 1 < arguments.count else { return nil }
+        let name = arguments[i + 1]
+        return name.isEmpty || name.hasPrefix("-") ? nil : name
+    }
+
+    /// The store the app uses: the standard domain, or (Debug only) the override suite.
+    static func forLaunch(arguments: [String] = CommandLine.arguments) -> SettingsStore {
+        #if DEBUG
+        if let name = overrideSuiteName(arguments: arguments), let suite = UserDefaults(suiteName: name) {
+            return SettingsStore(defaults: suite)
+        }
+        #endif
+        return SettingsStore()
+    }
 
     func load() -> AppSettings {
         guard let data = defaults.data(forKey: Self.key),

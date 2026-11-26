@@ -3,7 +3,8 @@ import SwiftUI
 /// The main window, the Settings window and the menu bar item (F13).
 ///
 /// The main window always opens on launch (ShellAppDelegate makes sure of it, also when macOS
-/// state restoration remembered it as closed), reopens on a Dock click and from the menu bar item,
+/// state restoration remembered it as closed), reopens on a Dock click, `open` and from the
+/// optional menu bar item (it works the same with the item hidden; see MainWindow),
 /// and comes to the front on the current Space. Settings... (Cmd-,) opens the Settings scene.
 struct ShellScenes: Scene {
     @ObservedObject var model: AppModel
@@ -21,10 +22,16 @@ struct ShellScenes: Scene {
             SettingsView(model: model)
         }
 
-        MenuBarExtra {
+        // Optional (Settings > Show menu bar icon); the main window does not depend on it.
+        // MenuBarExtra writes the binding back on every scene update (KVO on the status item);
+        // a plain `$model.settings...` binding republishes all settings each time and recursed
+        // until the stack overflowed, so the setter ignores writes that change nothing.
+        MenuBarExtra(isInserted: Binding(get: { model.settings.showMenuBarIcon },
+                                         set: { model.setShowMenuBarIcon($0) })) {
             MenuBarContent(model: model)
         } label: {
-            // Created at launch: registers openWindow so the closed main window can be reopened.
+            // Created at launch when shown: one more registration of openWindow (MainWindow has
+            // fallbacks for when the item is hidden).
             // Icon only while stopped; a short text (code, Connecting, Live) while sharing.
             HStack(spacing: 4) {
                 Image(systemName: model.isRunning ? "display.2" : "display")

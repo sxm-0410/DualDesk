@@ -52,6 +52,33 @@ final class MainWindowTests: XCTestCase {
         XCTAssertTrue(MainWindow.isVisible)
     }
 
+    func testOpenRoutesPreferTheLiveWindowThenTheRegisteredAction() {
+        XCTAssertEqual(MainWindow.routes(hasWindow: true, hasOpenAction: true),
+                       [.frontExistingWindow, .openWindowAction])
+        XCTAssertEqual(MainWindow.routes(hasWindow: true, hasOpenAction: false), [.frontExistingWindow])
+        // Menu bar icon hidden, no NSWindow yet: an action registered by another view.
+        XCTAssertEqual(MainWindow.routes(hasWindow: false, hasOpenAction: true), [.openWindowAction])
+        XCTAssertEqual(MainWindow.routes(hasWindow: false, hasOpenAction: false), [])
+    }
+
+    func testClosedWindowIsKeptAndTheOpenerIsRegisteredWithoutTheMenuBar() async throws {
+        let window = try await liveMainWindow()
+        XCTAssertTrue(MainWindow.canOpen)
+        window.performClose(nil) // the close button
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertFalse(MainWindow.isVisible)
+        XCTAssertNotNil(MainWindow.window, "SwiftUI keeps the closed Window scene's NSWindow")
+        XCTAssertTrue(MainWindow.openWithRegisteredAction(), "the main window's content registered an opener")
+        for _ in 0..<30 where !MainWindow.isVisible {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertTrue(MainWindow.isVisible, "the registered action reopens the closed window")
+        window.performClose(nil)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        MainWindow.show()
+        XCTAssertTrue(MainWindow.isVisible, "show() brings it back after a close")
+    }
+
     func testLastWindowCloseKeepsTheAppRunning() {
         let delegate = (NSApp.delegate as? ShellAppDelegate) ?? ShellAppDelegate()
         XCTAssertFalse(delegate.applicationShouldTerminateAfterLastWindowClosed(NSApp))

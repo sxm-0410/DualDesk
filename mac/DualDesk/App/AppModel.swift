@@ -118,7 +118,7 @@ final class AppModel: ObservableObject {
     }
 
     /// The real app: PairingClient against the hosted service, StreamEngine, DisplayManager.shared.
-    static func live(store: SettingsStore = SettingsStore()) -> AppModel {
+    static func live(store: SettingsStore = .forLaunch()) -> AppModel {
         let settings = store.load()
         let pairing = PairingClient()
         let engine = StreamEngine(pairing: pairing, settings: settings.streamSettings)
@@ -137,6 +137,12 @@ final class AppModel: ObservableObject {
     }
 
     // MARK: - Actions
+
+    /// Shows or hides the menu bar item; a write of the current value is ignored (no publish).
+    func setShowMenuBarIcon(_ show: Bool) {
+        guard settings.showMenuBarIcon != show else { return }
+        settings.showMenuBarIcon = show
+    }
 
     /// Starts pairing and sharing. Without Screen Recording permission nothing starts and the
     /// engine reports `.needsScreenRecordingPermission` (no system prompt is shown).

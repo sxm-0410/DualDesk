@@ -151,6 +151,21 @@ final class AppModelTests: XCTestCase {
         return AppModel(engine: engine, display: display, loginItem: login, store: store, viewerLeaveGrace: leaveGrace)
     }
 
+    func testMenuBarIconToggleSavesAndIgnoresNoOpWrites() {
+        let model = makeModel()
+        var publishes = 0
+        let sub = model.objectWillChange.sink { publishes += 1 }
+        model.setShowMenuBarIcon(true) // MenuBarExtra writes the current value back on updates
+        XCTAssertEqual(publishes, 0, "writing the current value must not republish (recursed before)")
+        model.setShowMenuBarIcon(false)
+        XCTAssertEqual(publishes, 1)
+        XCTAssertFalse(store.load().showMenuBarIcon, "hidden icon is remembered")
+        model.setShowMenuBarIcon(true)
+        XCTAssertTrue(store.load().showMenuBarIcon)
+        sub.cancel()
+        XCTAssertTrue(engine.log.isEmpty, "the icon setting does not touch sharing")
+    }
+
     func testExtendCreatesDisplayOnViewerJoinAndRemovesItOnLeave() async {
         let model = makeModel()
         model.start()
@@ -561,6 +576,40 @@ final class AppSettingsTests: XCTestCase {
         XCTAssertFalse(s.hiDPI)
         XCTAssertEqual(s.placement, .right)
         XCTAssertEqual(s.alignment, .center)
+        XCTAssertTrue(s.showMenuBarIcon, "menu bar icon shown by default")
+    }
+
+    func testMenuBarIconRoundTripAndOldStoreWithoutTheKey() {
+        let store = freshStore()
+        var s = AppSettings()
+        s.showMenuBarIcon = false
+        s.mode = .mirror
+        store.save(s)
+        XCTAssertEqual(store.load(), s)
+        XCTAssertFalse(store.load().showMenuBarIcon)
+
+        // A store written before the setting existed: icon shown, other values kept.
+        let old = #"{"mode":"mirror","placement":"left","alignment":"end","resolution":{"matchViewer":{}},"hiDPI":true,"frameRate":30,"bitrateMbps":12}"#
+        store.defaults.set(Data(old.utf8), forKey: SettingsStore.key)
+        let loaded = store.load()
+        XCTAssertTrue(loaded.showMenuBarIcon)
+        XCTAssertEqual(loaded.mode, .mirror)
+        XCTAssertEqual(loaded.placement, .left)
+        XCTAssertEqual(loaded.alignment, .end)
+        XCTAssertTrue(loaded.hiDPI)
+        XCTAssertEqual(loaded.frameRate, 30)
+
+        // A wrong type falls back to the default too.
+        store.defaults.set(Data(#"{"showMenuBarIcon":"no"}"#.utf8), forKey: SettingsStore.key)
+        XCTAssertTrue(store.load().showMenuBarIcon)
+    }
+
+    func testSettingsSuiteOverrideArgument() {
+        XCTAssertNil(SettingsStore.overrideSuiteName(arguments: ["DualDesk"]))
+        XCTAssertEqual(SettingsStore.overrideSuiteName(arguments: ["DualDesk", "--settings-suite", "x.test"]), "x.test")
+        XCTAssertNil(SettingsStore.overrideSuiteName(arguments: ["DualDesk", "--settings-suite"]), "missing value")
+        XCTAssertNil(SettingsStore.overrideSuiteName(arguments: ["DualDesk", "--settings-suite", "--other"]))
+        XCTAssertNil(SettingsStore.overrideSuiteName(arguments: ["DualDesk", "--settings-suite", ""]))
     }
 
     func testRoundTrip() {

@@ -14,6 +14,9 @@ final class ShellAppDelegate: NSObject, NSApplicationDelegate {
         guard !Self.isTestHost else { return }
         // A `--stream-test` process that receives the user's `open` forwards it here.
         MainWindow.observeShowRequests()
+        #if DEBUG
+        MainWindow.observeDebugCloseRequests()
+        #endif
         model.start()
         // Always show the window on launch, also when state restoration remembered it as closed,
         // and bring it to the front (a launched app is not always activated). Deferred one run
@@ -27,7 +30,7 @@ final class ShellAppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
-    /// The window can close while sharing runs; the menu bar item keeps control (F13).
+    /// The window can close while sharing runs; the Dock icon (and the optional menu bar item) keep control (F13).
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }

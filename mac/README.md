@@ -31,13 +31,18 @@ WebRTC: stasel/WebRTC pinned to 158.0.0.
 - Main window: status, viewer address, code, QR, Start/Stop, permission help, Mirror/Extend and the live
   controls (Extend position/alignment/size/HiDPI, frame rate, quality, stats). Resizable (min 420x360,
   opens at 480x640, never taller than the screen); the form scrolls.
-- Settings (Cmd-, or DualDesk > Settings...): Start at login, viewer address (Copy), and the remembered
+- Settings (Cmd-, or DualDesk > Settings...): Start at login, Show menu bar icon, viewer address (Copy), and the remembered
   sharing settings (mode, frame rate, quality, arrangement, size, HiDPI). They are the same values as
   the main window's and apply live.
 - Menu bar item: icon only while stopped; the code while waiting, "Connecting", "Live" while streaming,
   "Permission" when Screen Recording is missing. Menu: Start/Stop, Disconnect viewer, Mode, Show window,
-  Settings..., Quit.
-- Known limit: "Show DualDesk window" from another app's full-screen Space switches to the desktop Space
+  Settings..., Quit. Optional: Settings > Show menu bar icon (on by default, applies live, remembered).
+- DualDesk is a regular Dock app (decided; no accessory / menu-bar-only mode). The main window opens on
+  launch, Dock click and `open` with or without the menu bar icon: closing it only orders it out, and the
+  SwiftUI opener is registered by the main window and Settings too, not only by the menu bar item.
+- Debug builds only: `--settings-suite <name>` keeps the settings in that UserDefaults suite instead of
+  `com.sxm.dualdesk` (shared with the installed app), e.g. to launch with the icon hidden for a check.
+- Known limit (accepted): "Show DualDesk window" from another app's full-screen Space switches to the desktop Space
   (macOS does this for every regular, Dock-icon app; only an accessory app without a Dock icon can show
   a window over a full-screen app).
 
