@@ -28,6 +28,12 @@ struct StreamStats: Equatable, Sendable, Encodable {
     var qualityLimitationReason: String?
     var nackCount: Int?
     var pliCount: Int?
+    /// Mean H.264/VP8 quantizer of the frames encoded since the previous snapshot (lower is sharper;
+    /// H.264 QP runs 0...51). From `qpSum` / `framesEncoded`.
+    var averageQp: Double?
+    /// `profile-level-id` of the H.264 bitstream actually produced (read from the encoder's SPS),
+    /// e.g. "4d0033" for Main 5.1. The negotiated one is in `codecParameters`.
+    var bitstreamProfileLevelId: String?
 }
 
 /// A Sendable copy of one RTCStatistics value.
@@ -60,6 +66,8 @@ struct StatsEntry: Equatable, Sendable {
 struct StatsSample: Equatable, Sendable {
     var bytesSent: Double
     var timestampUs: Double
+    var qpSum: Double? = nil
+    var framesEncoded: Double? = nil
 }
 
 enum StreamStatsParser {
@@ -100,10 +108,18 @@ enum StreamStatsParser {
             s.roundTripTimeMs = pair.values["currentRoundTripTime"]?.double.map { ($0 * 1000 * 10).rounded() / 10 }
         }
 
-        let sample = v["bytesSent"]?.double.map { StatsSample(bytesSent: $0, timestampUs: out.timestampUs) }
+        let qpSum = v["qpSum"]?.double
+        let sample = v["bytesSent"]?.double.map {
+            StatsSample(bytesSent: $0, timestampUs: out.timestampUs, qpSum: qpSum,
+                        framesEncoded: qpSum == nil ? nil : v["framesEncoded"]?.double)
+        }
         if let sample, let previous, sample.timestampUs > previous.timestampUs, sample.bytesSent >= previous.bytesSent {
             let seconds = (sample.timestampUs - previous.timestampUs) / 1_000_000
             s.bitrateBps = Int(((sample.bytesSent - previous.bytesSent) * 8 / seconds).rounded())
+        }
+        if let qp = sample?.qpSum, let frames = sample?.framesEncoded,
+           let qp0 = previous?.qpSum, let frames0 = previous?.framesEncoded, frames > frames0, qp >= qp0 {
+            s.averageQp = ((qp - qp0) / (frames - frames0) * 10).rounded() / 10
         }
         return (s, sample ?? previous)
     }

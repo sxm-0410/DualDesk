@@ -10,8 +10,10 @@ struct CodecDescriptor: Equatable, Sendable {
 
 enum CodecPreference {
     /// Order for `RTCRtpTransceiver.setCodecPreferences`:
-    /// 1. H.264 (VideoToolbox hardware encoder): Constrained High, then Constrained Baseline,
-    ///    then any other H.264 profile; packetization-mode=1 before 0.
+    /// 1. H.264 (VideoToolbox hardware encoder): Constrained High, High, Main, Constrained
+    ///    Baseline, then any other H.264 profile; packetization-mode=1 before 0. The viewer keeps
+    ///    this order, so it picks the most efficient profile it can decode (Chrome: Main;
+    ///    Safari: Constrained High; Firefox: Constrained Baseline).
     /// 2. VP8, the fallback when the viewer has no H.264 decoder (software libvpx).
     /// 3. rtx, red, ulpfec (retransmission and FEC for the codecs above).
     /// Dropped: VP9, AV1, H265 (software encoders here, or no use) and flexfec.
@@ -35,8 +37,10 @@ enum CodecPreference {
             let profileRank: Int
             switch profile {
             case "640c": profileRank = 0 // Constrained High
-            case "42e0": profileRank = 1 // Constrained Baseline
-            default: profileRank = 2
+            case "6400": profileRank = 1 // High (no B-frames from WebRTC's encoder)
+            case "4d00": profileRank = 2 // Main
+            case "42e0": profileRank = 3 // Constrained Baseline
+            default: profileRank = 4
             }
             let modeRank = codec.parameters["packetization-mode"] == "1" ? 0 : 1
             return profileRank * 2 + modeRank
@@ -64,6 +68,10 @@ enum H264ProfileLevel {
     /// Level 5.1 (level_idc 51 = 0x33).
     static let streamLevel: UInt8 = 0x33
 
+    /// H.264 profiles DualDesk offers on top of WebRTC's (Constrained High 640c1f, Constrained
+    /// Baseline 42e01f): High and Main, both encoded by VideoToolbox in hardware.
+    static let additionalProfiles = ["64001f", "4d001f"]
+
     /// `profileLevelId` with its level byte raised to at least `level`. Anything that is not
     /// six hex digits comes back unchanged.
     static func raisingLevel(of profileLevelId: String, toAtLeast level: UInt8 = streamLevel) -> String {
@@ -79,6 +87,29 @@ enum H264ProfileLevel {
         var p = parameters
         if let id = p["profile-level-id"] { p["profile-level-id"] = raisingLevel(of: id) }
         return p
+    }
+}
+
+/// Reads an encoded H.264 access unit (Annex B, as WebRTC's VideoToolbox encoder emits it).
+enum H264Bitstream {
+    /// `profile-level-id` (profile_idc, constraint flags, level_idc as six hex digits) of the
+    /// first SPS (NAL type 7) in `annexB`, e.g. "42e033" or "4d0033"; nil without an SPS.
+    static func profileLevelId(inAnnexB annexB: Data) -> String? {
+        let bytes = [UInt8](annexB.prefix(4096))
+        var i = 0
+        while i + 3 < bytes.count {
+            // Start code 00 00 01 (a 4-byte 00 00 00 01 ends with the same three bytes).
+            if bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 1 {
+                let header = i + 3
+                if header + 3 < bytes.count, bytes[header] & 0x1F == 7 {
+                    return bytes[(header + 1)...(header + 3)].map { String(format: "%02x", $0) }.joined()
+                }
+                i = header
+            } else {
+                i += 1
+            }
+        }
+        return nil
     }
 }
 

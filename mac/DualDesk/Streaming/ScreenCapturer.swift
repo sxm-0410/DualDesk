@@ -7,11 +7,11 @@ import WebRTC
 
 /// ScreenCaptureKit capture of one display into WebRTC (F5 Mirror, and Extend's virtual display).
 ///
-/// Frames are NV12 (`420v`) IOSurface-backed pixel buffers at ONE PIXEL PER POINT: the stream is
-/// configured with the display's point size (capped at 2560x1440), so on a HiDPI display
-/// ScreenCaptureKit downscales the 2x framebuffer on the GPU and DualDesk never encodes more than
-/// 2560x1440 pixels. The buffers go to WebRTC untouched and reach the VideoToolbox encoder without
-/// a copy.
+/// Frames are NV12 (`420v`) IOSurface-backed pixel buffers sized by `CaptureGeometry.captureSize`:
+/// the display's NATIVE pixels (a HiDPI display's 2x backing store, `captureResolution = .best`)
+/// fitted into the viewer's pixel box, never upscaled, at most 2560x1440. ScreenCaptureKit does
+/// the scaling on the GPU. The buffers go to WebRTC untouched and reach the VideoToolbox encoder
+/// without a copy.
 ///
 /// `retarget(to:)` restarts only the SCStream; the frame sink (the peer connection's video source)
 /// stays, so the viewer keeps its connection while capture switches displays.
@@ -33,6 +33,7 @@ final class ScreenCapturer: RTCVideoCapturer, VideoCapturing, SCStreamOutput, SC
     private var _lastBuffer: CVPixelBuffer?
     private var _lastDeliveryNs: Int64 = 0
     private var _outputSize: CGSize?
+    private var _viewerBox: PixelSize?
     // Touched only by control calls, which StreamEngine serialises.
     private(set) var displayID: CGDirectDisplayID
     private var frameRate = StreamSettings.defaultFrameRate
@@ -58,14 +59,20 @@ final class ScreenCapturer: RTCVideoCapturer, VideoCapturing, SCStreamOutput, SC
         return false
     }
 
+    func setViewerPixelBox(_ box: PixelSize?) {
+        lock.withLock { _viewerBox = box }
+    }
+
     func start(frameRate fps: Int) async throws {
         await stop()
         frameRate = StreamSettings.snapFrameRate(fps)
         // SCShareableContent shows the system prompt when access is missing: never reach it then.
         guard ScreenRecordingPermission.isGranted else { throw CaptureError.permissionDenied }
         let display = try await findDisplay(displayID)
-        // SCDisplay width/height are points.
-        let size = CaptureGeometry.outputSize(forPoints: CGSize(width: display.width, height: display.height))
+        // SCDisplay width/height are points; the display mode knows the backing pixels.
+        let points = PixelSize(width: display.width, height: display.height)
+        let native = CaptureGeometry.nativePixels(ofDisplay: displayID) ?? points
+        let size = CaptureGeometry.captureSize(sourcePixels: native, viewerPixels: lock.withLock { _viewerBox })
         let config = Self.makeConfiguration(width: size.width, height: size.height, fps: frameRate)
         let stream = SCStream(filter: SCContentFilter(display: display, excludingWindows: []),
                               configuration: config, delegate: self)
@@ -83,7 +90,7 @@ final class ScreenCapturer: RTCVideoCapturer, VideoCapturing, SCStreamOutput, SC
             throw error
         }
         startRepeatTimer()
-        Self.log.info("capturing display \(self.displayID) at \(size.width)x\(size.height) px, \(self.frameRate) fps")
+        Self.log.info("capturing display \(self.displayID) (\(native.description, privacy: .public) px) at \(size.width)x\(size.height) px, \(self.frameRate) fps")
     }
 
     /// A display DualDesk just created (Extend) can take a moment to appear in SCShareableContent.
@@ -133,6 +140,9 @@ final class ScreenCapturer: RTCVideoCapturer, VideoCapturing, SCStreamOutput, SC
         c.queueDepth = queueDepth
         c.showsCursor = true
         c.capturesAudio = false
+        // Render from the backing store (2x on HiDPI), not the 1x point grid, then scale to
+        // width x height: a 1662x1080 frame of a 3024x1964 display carries real detail.
+        c.captureResolution = .best
         return c
     }
 

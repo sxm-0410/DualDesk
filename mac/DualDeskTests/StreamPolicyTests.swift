@@ -31,11 +31,16 @@ final class StreamPolicyTests: XCTestCase {
         let plan = StreamSettings(bitrateMbps: 8, frameRate: 30).encodingPlan
         XCTAssertEqual(plan.maxBitrateBps, 8_000_000)
         XCTAssertEqual(plan.maxFramerate, 30)
-        XCTAssertEqual(plan.startBitrateBps, 4_000_000, "BWE starts at 4 Mbps")
+        XCTAssertEqual(plan.startBitrateBps, 8_000_000, "BWE starts at the cap")
+        XCTAssertEqual(plan.minBitrateBps, 2_000_000, "floor: a quarter of the cap")
         XCTAssertTrue(plan.maintainResolution)
         XCTAssertEqual(plan.scaleResolutionDownBy, 1)
         let low = StreamSettings(bitrateMbps: 4, frameRate: 60).encodingPlan
         XCTAssertEqual(low.startBitrateBps, 4_000_000)
+        XCTAssertEqual(low.minBitrateBps, 1_000_000)
+        let high = StreamSettings(bitrateMbps: 25).encodingPlan
+        XCTAssertEqual(high.startBitrateBps, 25_000_000)
+        XCTAssertEqual(high.minBitrateBps, 3_000_000, "floor capped at 3 Mbps")
         XCTAssertEqual(StreamSettings(bitrateMbps: 12.5).encodingPlan.maxBitrateBps, 12_500_000)
     }
 

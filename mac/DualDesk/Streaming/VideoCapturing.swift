@@ -56,6 +56,14 @@ protocol VideoCapturing: AnyObject {
     /// Switch what is captured, keeping the frame sink (the peer connection is untouched).
     func retarget(to source: StreamSource) async throws
     func stop() async
+    /// The viewer's screen in device pixels (`CaptureGeometry.viewerPixelBox`). A display source
+    /// is then captured at `CaptureGeometry.captureSize(sourcePixels:viewerPixels:)`. Set before
+    /// `start`; it also applies to later `retarget(to:)` calls. Default: ignored.
+    func setViewerPixelBox(_ box: PixelSize?)
+}
+
+extension VideoCapturing {
+    func setViewerPixelBox(_ box: PixelSize?) {}
 }
 
 /// Shared frame hand-off for both capturers.

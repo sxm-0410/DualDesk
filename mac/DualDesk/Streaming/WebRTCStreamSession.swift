@@ -64,7 +64,7 @@ final class WebRTCRuntime: @unchecked Sendable {
     private init() {
         RTCInitializeSSL()
         diagnostics.start()
-        factory = RTCPeerConnectionFactory(encoderFactory: DualDeskVideoEncoderFactory(),
+        factory = RTCPeerConnectionFactory(encoderFactory: DualDeskVideoEncoderFactory(diagnostics: diagnostics),
                                            decoderFactory: RTCDefaultVideoDecoderFactory())
     }
 }
@@ -76,10 +76,18 @@ final class EncoderDiagnostics: @unchecked Sendable {
     private let lock = NSLock()
     private var _hardwareAccelerated: Bool?
     private var _warnings: [String] = []
+    private var _bitstreamProfileLevelId: String?
     private static let log = Logger(subsystem: "com.sxm.dualdesk", category: "webrtc")
 
     /// From the most recently created H.264 compression session; nil before the first one.
     var hardwareAccelerated: Bool? { lock.withLock { _hardwareAccelerated } }
+    /// `profile-level-id` read from the SPS of the most recent H.264 key frame (what the viewer
+    /// actually decodes, which may differ from what the SDP says; see `H264ProfileLevel`).
+    var bitstreamProfileLevelId: String? { lock.withLock { _bitstreamProfileLevelId } }
+
+    func recordBitstream(profileLevelId: String) {
+        lock.withLock { _bitstreamProfileLevelId = profileLevelId }
+    }
     /// Encoder warnings seen so far (for example a frame rate above the H.264 level's limit).
     var warnings: [String] { lock.withLock { _warnings } }
 
@@ -106,16 +114,79 @@ final class EncoderDiagnostics: @unchecked Sendable {
 /// encoder is built for level 5.1 instead of the negotiated level (see `H264ProfileLevel`).
 final class DualDeskVideoEncoderFactory: NSObject, RTCVideoEncoderFactory {
     private let base = RTCDefaultVideoEncoderFactory()
+    private let diagnostics: EncoderDiagnostics?
+
+    init(diagnostics: EncoderDiagnostics? = nil) {
+        self.diagnostics = diagnostics
+        super.init()
+    }
 
     func createEncoder(_ info: RTCVideoCodecInfo) -> RTCVideoEncoder? {
         guard info.name == kRTCVideoCodecH264Name else { return base.createEncoder(info) }
         let adjusted = RTCVideoCodecInfo(name: info.name, parameters: H264ProfileLevel.encoderParameters(info.parameters))
-        return RTCVideoEncoderH264(codecInfo: adjusted)
+        return DiagnosticH264Encoder(codecInfo: adjusted, diagnostics: diagnostics)
     }
 
+    /// WebRTC's list (H.264 Constrained High and Constrained Baseline, VP8, ...) plus H.264 High
+    /// and Main, which VideoToolbox encodes in hardware too. Chrome's receiver lists Main
+    /// (4d001f) but not Constrained High, so Chrome negotiates Main (CABAC entropy coding) instead
+    /// of Constrained Baseline. WebRTC's encoder never uses B-frames (`AllowFrameReordering` off),
+    /// whatever the profile.
     func supportedCodecs() -> [RTCVideoCodecInfo] {
-        base.supportedCodecs()
+        var codecs = base.supportedCodecs()
+        let extra = H264ProfileLevel.additionalProfiles.map {
+            RTCVideoCodecInfo(name: kRTCVideoCodecH264Name, parameters: [
+                "profile-level-id": $0, "packetization-mode": "1", "level-asymmetry-allowed": "1",
+            ])
+        }
+        let firstH264 = codecs.firstIndex { $0.name == kRTCVideoCodecH264Name } ?? 0
+        codecs.insert(contentsOf: extra, at: min(codecs.count, firstH264 + 1))
+        return codecs
     }
+}
+
+/// WebRTC's VideoToolbox H.264 encoder, unchanged, plus one observation: the SPS of each key
+/// frame is read so `EncoderDiagnostics.bitstreamProfileLevelId` reports the profile and level the
+/// viewer really decodes. Every call is forwarded as is.
+final class DiagnosticH264Encoder: NSObject, RTCVideoEncoder {
+    private let inner: RTCVideoEncoderH264
+    private let diagnostics: EncoderDiagnostics?
+
+    init(codecInfo: RTCVideoCodecInfo, diagnostics: EncoderDiagnostics?) {
+        inner = RTCVideoEncoderH264(codecInfo: codecInfo)
+        self.diagnostics = diagnostics
+        super.init()
+    }
+
+    func setCallback(_ callback: RTCVideoEncoderCallback?) {
+        guard let callback, let diagnostics else { inner.setCallback(callback); return }
+        inner.setCallback { image, info in
+            if image.frameType == .videoFrameKey, let id = H264Bitstream.profileLevelId(inAnnexB: image.buffer) {
+                diagnostics.recordBitstream(profileLevelId: id)
+            }
+            return callback(image, info)
+        }
+    }
+
+    func startEncode(with settings: RTCVideoEncoderSettings, numberOfCores: Int32) -> Int {
+        inner.startEncode(with: settings, numberOfCores: numberOfCores)
+    }
+
+    func release() -> Int { inner.release() }
+
+    func encode(_ frame: RTCVideoFrame, codecSpecificInfo info: RTCCodecSpecificInfo?, frameTypes: [NSNumber]) -> Int {
+        inner.encode(frame, codecSpecificInfo: info, frameTypes: frameTypes)
+    }
+
+    func setBitrate(_ bitrateKbit: UInt32, framerate: UInt32) -> Int32 {
+        inner.setBitrate(bitrateKbit, framerate: framerate)
+    }
+
+    func implementationName() -> String { inner.implementationName() }
+    func scalingSettings() -> RTCVideoEncoderQpThresholds? { inner.scalingSettings() }
+    var resolutionAlignment: Int { inner.resolutionAlignment }
+    var applyAlignmentToAllSimulcastLayers: Bool { inner.applyAlignmentToAllSimulcastLayers }
+    var supportsNativeHandle: Bool { inner.supportsNativeHandle }
 }
 
 // MARK: - The real session
@@ -132,6 +203,7 @@ final class WebRTCStreamSession: StreamSession {
     private(set) var codecPreferenceNote = ""
 
     private let pc: RTCPeerConnection
+    private let runtime: WebRTCRuntime
     private let videoSource: RTCVideoSource
     private let track: RTCVideoTrack
     private let transceiver: RTCRtpTransceiver
@@ -139,9 +211,12 @@ final class WebRTCStreamSession: StreamSession {
     private var plan: VideoEncodingPlan
     private var lastSample: StatsSample?
     private var closed = false
+    /// The remote answer is applied (the bandwidth estimator's settings only apply from then on).
+    private var answered = false
 
     init(configuration: StreamSessionConfiguration, runtime: WebRTCRuntime = .shared) throws {
         let factory = runtime.factory
+        self.runtime = runtime
         plan = configuration.plan
 
         let rtc = RTCConfiguration()
@@ -183,17 +258,43 @@ final class WebRTCStreamSession: StreamSession {
             Task { @MainActor in self?.onLocalCandidate?(candidate) }
         }
         observer.onConnectionState = { [weak self] state in
-            Task { @MainActor in self?.onConnectionState?(state) }
+            Task { @MainActor in
+                if state == .connected { self?.scheduleStartRateReassert() }
+                self?.onConnectionState?(state)
+            }
         }
     }
 
-    /// H.264 first, VP8 as the fallback, nothing else (CodecPreference). The spec takes the list
-    /// from the receiver capabilities; the sender list is tried if this WebRTC build insists.
+    /// WebRTC probes the link right after it connects. With a video-only stream the probes cannot
+    /// be filled at that moment (the encoder has produced little), so they measure a few Mbps, and
+    /// GoogCC lowers its estimate to about what has been sent so far, then climbs back additively
+    /// (measured: 20 -> 5.6 Mbps at 0.5 s, back to 18 Mbps only after ~16 s). Setting the start
+    /// rate once more after the probes have reported keeps the session at its cap from the
+    /// start; real congestion still lowers the estimate afterwards as usual.
+    static let startRateReassertDelay: TimeInterval = 1.0
+    private var startRateReasserted = false
+
+    private func scheduleStartRateReassert() {
+        guard !startRateReasserted else { return }
+        startRateReasserted = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.startRateReassertDelay) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.closed else { return }
+                _ = self.pc.setBweMinBitrateBps(self.bweFloor(self.plan), currentBitrateBps: NSNumber(value: self.plan.startBitrateBps),
+                                                maxBitrateBps: nil)
+            }
+        }
+    }
+
+    /// H.264 first, VP8 as the fallback, nothing else (CodecPreference). The sender capabilities
+    /// come first: only they list the H.264 profiles DualDesk's encoder factory adds (Main, High);
+    /// the receiver list (Constrained High and Baseline only) is the fallback for builds that
+    /// accept only receiver capabilities.
     private static func preferCodecs(on transceiver: RTCRtpTransceiver, factory: RTCPeerConnectionFactory) -> String {
         let kind = kRTCMediaStreamTrackKindVideo
         let lists: [(String, [RTCRtpCodecCapability])] = [
-            ("receiver", factory.rtpReceiverCapabilities(forKind: kind).codecs),
             ("sender", factory.rtpSenderCapabilities(forKind: kind).codecs),
+            ("receiver", factory.rtpReceiverCapabilities(forKind: kind).codecs),
         ]
         var errors: [String] = []
         for (name, codecs) in lists {
@@ -237,9 +338,15 @@ final class WebRTCStreamSession: StreamSession {
                 else { c.resume() }
             }
         }
+        answered = true
         apply(plan)
-        // Start the bandwidth estimate near a LAN-friendly rate instead of 300 kbps.
-        _ = pc.setBweMinBitrateBps(nil, currentBitrateBps: NSNumber(value: plan.startBitrateBps), maxBitrateBps: nil)
+        // Start the bandwidth estimate at the plan's start rate (the cap) instead of WebRTC's
+        // 300 kbps guess, and never let it fall below the floor.
+        _ = pc.setBweMinBitrateBps(bweFloor(plan), currentBitrateBps: NSNumber(value: plan.startBitrateBps), maxBitrateBps: nil)
+    }
+
+    private func bweFloor(_ plan: VideoEncodingPlan) -> NSNumber? {
+        plan.minBitrateBps > 0 ? NSNumber(value: plan.minBitrateBps) : nil
     }
 
     func addRemoteCandidate(_ candidate: IceCandidate) async throws {
@@ -253,19 +360,28 @@ final class WebRTCStreamSession: StreamSession {
     }
 
     func apply(_ plan: VideoEncodingPlan) {
+        let previous = self.plan
         self.plan = plan
         let sender = transceiver.sender
         let parameters = sender.parameters
         for encoding in parameters.encodings {
             encoding.isActive = true
             encoding.maxBitrateBps = NSNumber(value: plan.maxBitrateBps)
+            encoding.minBitrateBps = plan.minBitrateBps > 0 ? NSNumber(value: plan.minBitrateBps) : nil
             encoding.maxFramerate = NSNumber(value: plan.maxFramerate)
             encoding.scaleResolutionDownBy = NSNumber(value: plan.scaleResolutionDownBy)
         }
-        if plan.maintainResolution {
-            parameters.degradationPreference = NSNumber(value: RTCDegradationPreference.maintainResolution.rawValue)
-        }
+        let preference: RTCDegradationPreference = plan.maintainResolution ? .maintainResolution : .maintainFramerate
+        parameters.degradationPreference = NSNumber(value: preference.rawValue)
         sender.parameters = parameters
+        guard answered else { return }
+        // A live change of the cap moves the floor; a higher cap also jumps the estimate up to it
+        // (otherwise WebRTC climbs there over many seconds).
+        if plan.startBitrateBps > previous.startBitrateBps {
+            _ = pc.setBweMinBitrateBps(bweFloor(plan), currentBitrateBps: NSNumber(value: plan.startBitrateBps), maxBitrateBps: nil)
+        } else if plan.minBitrateBps != previous.minBitrateBps {
+            _ = pc.setBweMinBitrateBps(bweFloor(plan) ?? NSNumber(value: 0), currentBitrateBps: nil, maxBitrateBps: nil)
+        }
     }
 
     func collectStats() async -> StreamStats? {
@@ -273,8 +389,11 @@ final class WebRTCStreamSession: StreamSession {
         let entries: [StatsEntry] = await withCheckedContinuation { c in
             pc.statistics { report in c.resume(returning: Self.entries(from: report)) }
         }
-        let (stats, sample) = StreamStatsParser.parse(entries, previous: lastSample)
+        var (stats, sample) = StreamStatsParser.parse(entries, previous: lastSample)
         lastSample = sample
+        if stats?.codec?.uppercased() == "H264" {
+            stats?.bitstreamProfileLevelId = runtime.diagnostics.bitstreamProfileLevelId
+        }
         return stats
     }
 

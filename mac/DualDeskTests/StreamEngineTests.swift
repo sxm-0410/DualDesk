@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreVideo
 import XCTest
 import WebRTC
 @testable import DualDesk
@@ -41,7 +42,10 @@ final class FakeCapturer: VideoCapturing {
     var onStop: ((Error) -> Void)?
     var outputSize: CGSize? { nil }
     var log: [String] = []
+    var viewerBoxes: [PixelSize?] = []
     var startError: Error?
+
+    func setViewerPixelBox(_ box: PixelSize?) { viewerBoxes.append(box) }
 
     init(source: StreamSource) { self.source = source }
     func start(frameRate: Int) async throws {
@@ -245,7 +249,7 @@ final class StreamEngineTests: XCTestCase {
         await until("answer") { s.answers.count == 1 }
         s.nextStats = StreamStats(codec: "VP8", encoderImplementation: "libvpx")
         s.onConnectionState?(.connected)
-        await until("VP8 from stats") { engine.state == .streaming(codec: "VP8", fps: 60, bitrateMbps: 12) }
+        await until("VP8 from stats") { engine.state == .streaming(codec: "VP8", fps: 60, bitrateMbps: StreamSettings.defaultBitrateMbps) }
         XCTAssertNil(engine.stats?.hardwareAccelerated, "hardware flag only for VideoToolbox")
         engine.stop()
     }
@@ -309,7 +313,7 @@ final class StreamEngineTests: XCTestCase {
         await connect(engine)
         svc.opened[0].push(answerJSON)
         sessions[0].onConnectionState?(.connected)
-        await until("streaming") { engine.state == .streaming(codec: "H264", fps: 60, bitrateMbps: 12) }
+        await until("streaming") { engine.state == .streaming(codec: "H264", fps: 60, bitrateMbps: StreamSettings.defaultBitrateMbps) }
 
         engine.setBitrate(mbps: 30)
         XCTAssertEqual(engine.settings.bitrateMbps, 25)
@@ -375,6 +379,55 @@ final class StreamEngineTests: XCTestCase {
         await engine.waitForPendingWork()
         XCTAssertEqual(capturers[0].log, ["start(60)", "stop"])
     }
+
+    func testCapturerGetsTheViewersPixelBoxBeforeStarting() async {
+        let engine = makeEngine()
+        await connect(engine, source: .display(1)) // viewer 1920x1080 at dpr 1
+        await engine.waitForPendingWork()
+        XCTAssertEqual(capturers[0].viewerBoxes, [PixelSize(width: 1920, height: 1080)])
+
+        // A HiDPI viewer replaces it: CSS size x dpr.
+        await until("second code") { pairing.code == "222222" }
+        svc.opened[1].push(#"{"type":"viewer-joined","viewer":{"width":1280,"height":800,"dpr":2,"name":"Mac"}}"#)
+        await until("second session") { sessions.count == 2 && capturers.count == 2 }
+        await engine.waitForPendingWork()
+        XCTAssertEqual(capturers[1].viewerBoxes, [PixelSize(width: 2560, height: 1600)])
+
+        // A capturer replaced mid-session (display -> synthetic) keeps the box.
+        engine.start(source: .synthetic(width: 3024, height: 1964))
+        await engine.waitForPendingWork()
+        XCTAssertEqual(capturers.count, 3)
+        XCTAssertEqual(capturers[2].viewerBoxes, [PixelSize(width: 2560, height: 1600)])
+        engine.stop()
+    }
+
+    func testPresetsApplyLiveAndAreAdditive() async {
+        let engine = makeEngine()
+        XCTAssertEqual(engine.preset, .balanced, "the defaults are the balanced preset")
+        await connect(engine)
+        svc.opened[0].push(answerJSON)
+        sessions[0].onConnectionState?(.connected)
+        await until("streaming") { engine.state == .streaming(codec: "H264", fps: 60, bitrateMbps: 20) }
+
+        engine.setPreset(.sharp)
+        XCTAssertEqual(engine.preset, .sharp)
+        XCTAssertEqual(sessions[0].plans.last?.maxBitrateBps, 25_000_000)
+        XCTAssertEqual(sessions[0].plans.last?.maxFramerate, 30)
+        XCTAssertEqual(sessions[0].plans.last?.maintainResolution, true)
+        XCTAssertEqual(engine.state, .streaming(codec: "H264", fps: 30, bitrateMbps: 25))
+
+        engine.setPreset(.smooth)
+        XCTAssertEqual(sessions[0].plans.last?.maxFramerate, 60)
+        XCTAssertEqual(sessions[0].plans.last?.maintainResolution, false, "smooth keeps the frame rate")
+        XCTAssertEqual(engine.state, .streaming(codec: "H264", fps: 60, bitrateMbps: 20))
+
+        engine.setBitrate(mbps: 10)
+        XCTAssertNil(engine.preset, "a custom bitrate is no preset")
+        await engine.waitForPendingWork()
+        XCTAssertEqual(capturers[0].log, ["start(60)", "fps(30)", "fps(60)"])
+        XCTAssertEqual(sessions.count, 1, "no renegotiation")
+        engine.stop()
+    }
 }
 
 /// The real WebRTC session, offline: what the host offers.
@@ -397,6 +450,67 @@ final class WebRTCStreamSessionTests: XCTestCase {
                       "Constrained Baseline, which every browser decodes")
         XCTAssertLessThanOrEqual(sdp.utf16.count, HostOutboundMessage.maxSdpLength, "fits the service's 12 KiB limit")
         XCTAssertTrue(session.codecPreferenceNote.contains("capabilities"), session.codecPreferenceNote)
+    }
+
+    func testOfferListsH264ProfilesMostEfficientFirst() async throws {
+        let session = try WebRTCStreamSession(configuration: StreamSessionConfiguration(plan: StreamSettings().encodingPlan))
+        defer { session.close() }
+        let sdp = try await session.makeOffer()
+        let profiles = SDPInspector.videoCodecs(in: sdp)
+            .filter { $0.name == "H264" }
+            .compactMap { c in c.fmtp?.split(separator: ";").first { $0.hasPrefix("profile-level-id=") }.map { String($0.dropFirst(17)) } }
+        XCTAssertEqual(profiles, ["640c1f", "64001f", "4d001f", "42e01f"],
+                       "Constrained High, High, Main (what Chrome picks), Constrained Baseline: \(session.codecPreferenceNote)")
+    }
+
+    func testEncoderFactoryOffersMainAndHigh() {
+        let factory = DualDeskVideoEncoderFactory()
+        let h264 = factory.supportedCodecs().filter { $0.name == "H264" }.compactMap { $0.parameters["profile-level-id"] }
+        XCTAssertEqual(h264, ["640c1f", "64001f", "4d001f", "42e01f"])
+        let main = factory.createEncoder(RTCVideoCodecInfo(name: "H264", parameters: [
+            "profile-level-id": "4d001f", "packetization-mode": "1", "level-asymmetry-allowed": "1",
+        ]))
+        XCTAssertEqual(main?.implementationName(), "VideoToolbox")
+    }
+
+    /// Encodes one frame with the real VideoToolbox encoder (no permission needed) and reads the
+    /// SPS: Main is really produced, at level 5.1, when Main is negotiated at 3.1.
+    func testVideoToolboxEncodesTheNegotiatedProfileAtLevel51() throws {
+        let diagnostics = EncoderDiagnostics()
+        let factory = DualDeskVideoEncoderFactory(diagnostics: diagnostics)
+        for (negotiated, expectedProfile) in [("4d001f", "4d"), ("42e01f", "42")] {
+            let encoder = try XCTUnwrap(factory.createEncoder(RTCVideoCodecInfo(name: "H264", parameters: [
+                "profile-level-id": negotiated, "packetization-mode": "1", "level-asymmetry-allowed": "1",
+            ])))
+            let gotKeyFrame = expectation(description: "key frame for \(negotiated)")
+            gotKeyFrame.assertForOverFulfill = false
+            encoder.setCallback { image, _ in
+                if image.frameType == .videoFrameKey { gotKeyFrame.fulfill() }
+                return true
+            }
+            let settings = RTCVideoEncoderSettings()
+            settings.name = "H264"
+            settings.width = 1920
+            settings.height = 1080
+            settings.startBitrate = 8000
+            settings.maxBitrate = 20000
+            settings.maxFramerate = 60
+            settings.mode = .screensharing
+            XCTAssertEqual(encoder.startEncode(with: settings, numberOfCores: 4), 0)
+            let pattern = TextTestPattern.shared(width: 1920, height: 1080)
+            var pb: CVPixelBuffer?
+            CVPixelBufferCreate(nil, 1920, 1080, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pb)
+            pattern.draw(into: try XCTUnwrap(pb), frame: 1)
+            let frame = RTCVideoFrame(buffer: RTCCVPixelBuffer(pixelBuffer: pb!), rotation: ._0, timeStampNs: 1_000_000)
+            XCTAssertEqual(encoder.encode(frame, codecSpecificInfo: nil,
+                                          frameTypes: [NSNumber(value: RTCFrameType.videoFrameKey.rawValue)]), 0)
+            wait(for: [gotKeyFrame], timeout: 5)
+            let id = try XCTUnwrap(diagnostics.bitstreamProfileLevelId)
+            XCTAssertEqual(String(id.prefix(2)), expectedProfile, "SPS \(id) for negotiated \(negotiated)")
+            XCTAssertEqual(String(id.suffix(2)), "33", "level 5.1 in the SPS (\(id))")
+            _ = encoder.release()
+        }
     }
 
     func testEncoderFactoryBuildsH264AtLevel51() {

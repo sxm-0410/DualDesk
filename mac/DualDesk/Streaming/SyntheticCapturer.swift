@@ -4,20 +4,36 @@ import CoreVideo
 import Foundation
 import WebRTC
 
+/// What the synthetic source draws.
+enum SyntheticPattern: String, Sendable, CaseIterable {
+    /// Moving colour bars, a frame counter and a noise strip (`TestPattern`).
+    case bars
+    /// Deterministic text-heavy grayscale screen for quality measurement (`TextTestPattern`).
+    case text
+}
+
 /// Animated test pattern with the same interface and frame format as ScreenCapturer: NV12 (`420v`)
 /// IOSurface-backed buffers from a pool, host-clock timestamps, at the requested size and fps.
 /// Eight colour bars scroll sideways (so every frame differs) over a band showing the frame
 /// counter next to a strip of per-frame noise (keeps the encoder at its bitrate cap). Needs no
 /// Screen Recording permission, so the whole pipeline can be tested headless.
 final class SyntheticCapturer: RTCVideoCapturer, VideoCapturing, @unchecked Sendable {
+    let pattern: SyntheticPattern
+    /// When true the source behaves like a display whose native pixels are width x height: frames
+    /// are sized by `CaptureGeometry.captureSize` for the viewer's pixel box, exactly as
+    /// ScreenCapturer sizes a real display. When false (default) the requested size is kept (capped).
+    let fitsViewer: Bool
     private let queue = DispatchQueue(label: "com.sxm.dualdesk.synthetic-capture", qos: .userInteractive)
     private let lock = NSLock()
     // Guarded by `lock`.
+    private var _sourceSize: PixelSize
+    private var _viewerBox: PixelSize?
     private var _size: (width: Int, height: Int)
     private var _pool: CVPixelBufferPool?
     private var _timer: DispatchSourceTimer?
     private var _frameRate = StreamSettings.defaultFrameRate
     private var _frameIndex: UInt64 = 0
+    private var _text: TextTestPattern?
 
     var onStop: ((Error) -> Void)?
 
@@ -33,7 +49,10 @@ final class SyntheticCapturer: RTCVideoCapturer, VideoCapturing, @unchecked Send
     /// Frames generated so far.
     var framesGenerated: UInt64 { lock.withLock { _frameIndex } }
 
-    init(width: Int, height: Int) {
+    init(width: Int, height: Int, pattern: SyntheticPattern = .bars, fitsViewer: Bool = false) {
+        self.pattern = pattern
+        self.fitsViewer = fitsViewer
+        _sourceSize = PixelSize(width: width, height: height)
         _size = CaptureGeometry.syntheticSize(width: width, height: height)
         super.init()
     }
@@ -43,12 +62,22 @@ final class SyntheticCapturer: RTCVideoCapturer, VideoCapturing, @unchecked Send
         return false
     }
 
+    func setViewerPixelBox(_ box: PixelSize?) {
+        lock.withLock { _viewerBox = box }
+    }
+
     func start(frameRate fps: Int) async throws {
         await stop()
-        let size = lock.withLock { _size }
+        let size: (width: Int, height: Int) = lock.withLock {
+            let s = CaptureGeometry.captureSize(sourcePixels: _sourceSize, viewerPixels: fitsViewer ? _viewerBox : nil)
+            _size = (s.width, s.height)
+            return _size
+        }
         let pool = try Self.makePool(width: size.width, height: size.height)
+        let text = pattern == .text ? TextTestPattern.shared(width: size.width, height: size.height) : nil
         lock.withLock {
             _pool = pool
+            _text = text
             _frameRate = StreamSettings.snapFrameRate(fps)
         }
         startTimer()
@@ -65,7 +94,7 @@ final class SyntheticCapturer: RTCVideoCapturer, VideoCapturing, @unchecked Send
     func retarget(to source: StreamSource) async throws {
         guard case let .synthetic(w, h) = source else { throw CaptureError.unsupportedSource(source.description) }
         let fps = lock.withLock { () -> Int in
-            _size = CaptureGeometry.syntheticSize(width: w, height: h)
+            _sourceSize = PixelSize(width: w, height: h)
             return _frameRate
         }
         try await start(frameRate: fps)
@@ -99,15 +128,19 @@ final class SyntheticCapturer: RTCVideoCapturer, VideoCapturing, @unchecked Send
     }
 
     private func renderAndDeliver() {
-        let next: (CVPixelBufferPool, UInt64)? = lock.withLock {
+        let next: (CVPixelBufferPool, UInt64, TextTestPattern?)? = lock.withLock {
             guard let pool = _pool, _timer != nil else { return nil }
             _frameIndex += 1
-            return (pool, _frameIndex)
+            return (pool, _frameIndex, _text)
         }
-        guard let (pool, index) = next else { return }
+        guard let (pool, index, text) = next else { return }
         var out: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &out) == kCVReturnSuccess, let pb = out else { return }
-        TestPattern.draw(into: pb, frame: index)
+        if let text {
+            text.draw(into: pb, frame: index)
+        } else {
+            TestPattern.draw(into: pb, frame: index)
+        }
         CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
         CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
         CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)

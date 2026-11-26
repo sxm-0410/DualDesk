@@ -74,6 +74,8 @@ final class StreamEngine: ObservableObject {
         let id: Int
         let session: StreamSession
         var capturer: VideoCapturing?
+        /// The viewer's screen in device pixels; display capture is fitted into it.
+        var viewerBox: PixelSize?
         var offerSent = false
         var localCandidates: [IceCandidate] = []
         var answerApplied = false
@@ -156,11 +158,26 @@ final class StreamEngine: ObservableObject {
     /// 30 or 60 fps (other values snap to the nearer one). Applied live to the capturer and encoder.
     func setFrameRate(_ fps: Int) {
         settings.setFrameRate(fps)
+        applyFrameRateToCapturer()
+        applySettings()
+    }
+
+    /// Bitrate, frame rate and congestion behaviour of `preset` at once, applied live.
+    func setPreset(_ preset: QualityPreset) {
+        let fpsChanged = settings.frameRate != preset.frameRate
+        settings.apply(preset)
+        if fpsChanged { applyFrameRateToCapturer() }
+        applySettings()
+    }
+
+    /// The preset the current settings equal; nil after a custom bitrate or frame rate.
+    var preset: QualityPreset? { settings.preset }
+
+    private func applyFrameRateToCapturer() {
         let rate = settings.frameRate
         if let capturer = active?.capturer {
             captureOps.enqueue { try? await capturer.setFrameRate(rate) }
         }
-        applySettings()
     }
 
     /// Ends the session, stops capture and pairing (all sockets close), and returns to `.idle`.
@@ -209,6 +226,7 @@ final class StreamEngine: ObservableObject {
             return
         }
         let a = ActiveSession(id: id, session: session)
+        a.viewerBox = CaptureGeometry.viewerPixelBox(info)
         active = a
         viewer = info
         stats = nil
@@ -318,6 +336,7 @@ final class StreamEngine: ObservableObject {
     private func startCapture(for a: ActiveSession, source: Source) {
         let capturer = deps.makeCapturer(source)
         capturer.frameSink = a.session.frameSink
+        capturer.setViewerPixelBox(a.viewerBox)
         installStopHandler(on: capturer, session: a.id)
         a.capturer = capturer
         let fps = settings.frameRate
@@ -354,6 +373,7 @@ final class StreamEngine: ObservableObject {
         } else {
             let replacement = deps.makeCapturer(newSource)
             replacement.frameSink = a.session.frameSink
+            replacement.setViewerPixelBox(a.viewerBox)
             installStopHandler(on: replacement, session: id)
             a.capturer = replacement
             captureOps.enqueue { [weak self] in
