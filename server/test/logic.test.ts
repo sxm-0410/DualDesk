@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { Limiter, canRelay, generateCode, ipKey, isValidCode, parseHello, parseMessage, sanitizeRelay, LOCK_MS } from "../src/logic";
+import {
+  CODE_TTL_MS, Limiter, LOCK_MS, RETAIN_MS, advanceRoom, canJoinRoom, canRelay, generateCode, ipKey, isValidCode, parseHello,
+  parseMessage, registerRoom, restoreRoom, retireRoom, roomAlarm, sanitizeRelay, type RoomRecord,
+} from "../src/logic";
 
 describe("code", () => {
   it("generates 6 digits, zero padded", () => {
@@ -83,5 +86,74 @@ describe("messages", () => {
     expect(canRelay("host", "answer")).toBe(false);
     expect(canRelay("host", "candidate") && canRelay("viewer", "candidate")).toBe(true);
     expect(canRelay("host", "hello")).toBe(false);
+  });
+});
+
+describe("room lifecycle (F4, persisted)", () => {
+  const T = 1_000_000;
+  const open = registerRoom(null, T)!;
+
+  it("a fresh code registers once and expires 5 min later", () => {
+    expect(open).toEqual({ phase: "open", expiresAt: T + CODE_TTL_MS });
+    expect(roomAlarm(open)).toBe(T + CODE_TTL_MS);
+    expect(registerRoom(open, T + 1)).toBeNull(); // code_in_use
+    expect(canJoinRoom(null, T)).toBe(false);
+    expect(canJoinRoom(open, T + CODE_TTL_MS - 1)).toBe(true);
+    expect(canJoinRoom(open, T + CODE_TTL_MS)).toBe(false);
+  });
+
+  it("is spent the moment a viewer joins, and the tombstone refuses everyone for 10 min", () => {
+    const used = retireRoom(open, "used", T + 5)!;
+    expect(used).toEqual({ phase: "retired", reason: "used", retiredAt: T + 5, purgeAt: T + 5 + RETAIN_MS });
+    expect(roomAlarm(used)).toBe(T + 5 + RETAIN_MS); // replaces the expiry deadline
+    expect(canJoinRoom(used, T + 6)).toBe(false);
+    expect(registerRoom(used, T + 6)).toBeNull();
+    expect(advanceRoom(used, T + CODE_TTL_MS, false)).toEqual({ rec: used, expired: false }); // no expiry after use
+    expect(advanceRoom(used, T + 5 + RETAIN_MS - 1, false).rec).toBe(used);
+  });
+
+  it("keeps the first retirement reason and deadline", () => {
+    const used = retireRoom(open, "used", T)!;
+    expect(retireRoom(used, "host-left", T + 1000)).toBe(used);
+    expect(retireRoom(null, "host-left", T)).toBeNull();
+  });
+
+  it("expires an unused code at its deadline (alarm), then refuses it", () => {
+    expect(advanceRoom(open, T + CODE_TTL_MS - 1, true)).toEqual({ rec: open, expired: false });
+    const { rec, expired } = advanceRoom(open, T + CODE_TTL_MS, true);
+    expect(expired).toBe(true);
+    expect(rec).toEqual({ phase: "retired", reason: "expired", retiredAt: T + CODE_TTL_MS, purgeAt: T + CODE_TTL_MS + RETAIN_MS });
+    expect(registerRoom(rec, T + CODE_TTL_MS + 1)).toBeNull();
+    expect(canJoinRoom(rec, T + CODE_TTL_MS + 1)).toBe(false);
+  });
+
+  it("purges the tombstone after 10 min, then the code is fresh again", () => {
+    const left = retireRoom(open, "host-left", T)!;
+    expect(advanceRoom(left, T + RETAIN_MS, false)).toEqual({ rec: null, expired: false });
+    expect(roomAlarm(null)).toBeNull();
+    expect(registerRoom(null, T + RETAIN_MS)).not.toBeNull();
+  });
+
+  it("defers the purge while a socket is still attached", () => {
+    const used = retireRoom(open, "used", T)!;
+    const { rec } = advanceRoom(used, T + RETAIN_MS, true);
+    expect(rec).toEqual({ ...used, purgeAt: T + 2 * RETAIN_MS });
+    expect(advanceRoom(rec, T + 2 * RETAIN_MS, false).rec).toBeNull();
+  });
+
+  it("after a restart (no sockets), an open code has lost its host and is retired", () => {
+    expect(restoreRoom(null, T)).toBeNull();
+    expect(restoreRoom(open, T + 10)).toEqual({ phase: "retired", reason: "host-left", retiredAt: T + 10, purgeAt: T + 10 + RETAIN_MS });
+    const late = restoreRoom(open, T + CODE_TTL_MS + 1)!; // eviction past expiry: still refused
+    expect(registerRoom(late, T + CODE_TTL_MS + 2)).toBeNull();
+  });
+
+  it("after a restart, a spent code stays refused within retention and is purged after it", () => {
+    const used: RoomRecord = retireRoom(open, "used", T)!;
+    const restored = restoreRoom(used, T + RETAIN_MS - 1);
+    expect(restored).toBe(used);
+    expect(registerRoom(restored, T + RETAIN_MS - 1)).toBeNull();
+    expect(canJoinRoom(restored, T + RETAIN_MS - 1)).toBe(false);
+    expect(restoreRoom(used, T + RETAIN_MS)).toBeNull();
   });
 });

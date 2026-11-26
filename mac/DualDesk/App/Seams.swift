@@ -24,6 +24,8 @@ protocol StreamControlling: AnyObject {
     func restartCapture()
     func setBitrate(mbps: Double)
     func setFrameRate(_ fps: Int)
+    /// Frame rate, bitrate and congestion behaviour of `preset` at once, live.
+    func setPreset(_ preset: QualityPreset)
     func stop()
     @discardableResult func requestPermission() -> Bool
 }

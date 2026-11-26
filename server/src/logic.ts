@@ -106,6 +106,64 @@ export function parseHello(m: Record<string, unknown>): Hello | null {
   return { width: Math.round(w), height: Math.round(h), dpr: d, name };
 }
 
+/** How long a retired code's record (tombstone) is kept, so a spent or expired code stays refused. */
+export const RETAIN_MS = 10 * 60 * 1000;
+
+export type RetireReason = "used" | "expired" | "host-left";
+
+/**
+ * Persisted room lifecycle (F4). `null` (no record) is a fresh code that a host may register.
+ * - open: a host registered the code; one viewer may join before `expiresAt`.
+ * - retired: spent, expired or abandoned; hosts and viewers are refused until `purgeAt`,
+ *   then the record is deleted and the code is fresh again.
+ * Invariant kept by the Room object: `open` only while the registering host socket is attached.
+ * All functions are pure; they return the same object when nothing changes.
+ */
+export type RoomRecord =
+  | { phase: "open"; expiresAt: number }
+  | { phase: "retired"; reason: RetireReason; retiredAt: number; purgeAt: number };
+
+/** A host registration: the new open record, or null if the code is open or retired. */
+export function registerRoom(r: RoomRecord | null, now: number): RoomRecord | null {
+  return r === null ? { phase: "open", expiresAt: now + CODE_TTL_MS } : null;
+}
+
+/** A viewer may join only an open, unexpired code. */
+export function canJoinRoom(r: RoomRecord | null, now: number): boolean {
+  return r?.phase === "open" && now < r.expiresAt;
+}
+
+/** Retires an open code. A retired code keeps its first reason and deadline; a fresh one stays fresh. */
+export function retireRoom(r: RoomRecord | null, reason: RetireReason, now: number): RoomRecord | null {
+  if (r?.phase !== "open") return r;
+  return { phase: "retired", reason, retiredAt: now, purgeAt: now + RETAIN_MS };
+}
+
+/**
+ * Applies due deadlines. An open code past `expiresAt` retires as expired (`expired: true`: tell
+ * and close the host). A retired record past `purgeAt` is deleted (null), unless a socket of the
+ * room is still attached (`live`): then deletion is deferred by another RETAIN_MS.
+ */
+export function advanceRoom(r: RoomRecord | null, now: number, live: boolean): { rec: RoomRecord | null; expired: boolean } {
+  if (r?.phase === "open" && now >= r.expiresAt) return { rec: retireRoom(r, "expired", now), expired: true };
+  if (r?.phase === "retired" && now >= r.purgeAt) return { rec: live ? { ...r, purgeAt: now + RETAIN_MS } : null, expired: false };
+  return { rec: r, expired: false };
+}
+
+/**
+ * State after the Room object starts (first use, eviction or restart). No sockets survive a
+ * restart, so an open code has lost its host: it retires as host-left, as a host close would.
+ */
+export function restoreRoom(r: RoomRecord | null, now: number): RoomRecord | null {
+  return advanceRoom(retireRoom(r, "host-left", now), now, false).rec;
+}
+
+/** When the room's alarm must fire next, or null when there is nothing to keep. */
+export function roomAlarm(r: RoomRecord | null): number | null {
+  if (r === null) return null;
+  return r.phase === "open" ? r.expiresAt : r.purgeAt;
+}
+
 /** Which message types may be relayed peer to peer, and in which direction. */
 export function canRelay(role: Role, type: string): boolean {
   if (!RELAY_TYPES.has(type)) return false;

@@ -144,6 +144,12 @@ final class AppModel: ObservableObject {
         settings.showMenuBarIcon = show
     }
 
+    /// The quality picker: a preset sets the frame rate and bitrate too; applied live and saved.
+    func setQuality(_ choice: QualityChoice) {
+        guard settings.quality != choice else { return }
+        settings.applyQuality(choice)
+    }
+
     /// Starts pairing and sharing. Without Screen Recording permission nothing starts and the
     /// engine reports `.needsScreenRecordingPermission` (no system prompt is shown).
     func start() {
@@ -241,12 +247,30 @@ final class AppModel: ObservableObject {
     private func settingsChanged(from old: AppSettings) {
         let new = settings
         store.save(new)
-        if new.bitrateMbps != old.bitrateMbps { engine.setBitrate(mbps: new.bitrateMbps) }
-        if new.frameRate != old.frameRate { engine.setFrameRate(new.frameRate) }
+        applyStreamSettings(new, from: old)
         if new.mode != old.mode || new.arrangement != old.arrangement
             || new.resolution != old.resolution || new.hiDPI != old.hiDPI {
             scheduleReconcile()
         }
+    }
+
+    /// Live quality changes: a preset goes to the engine in one call (frame rate, bitrate and
+    /// congestion behaviour); manual values go one by one.
+    private func applyStreamSettings(_ new: AppSettings, from old: AppSettings) {
+        if new.quality != old.quality, let preset = new.quality.preset {
+            engine.setPreset(preset)
+            return
+        }
+        if new.quality != old.quality, old.quality.preset?.keepsResolution == false {
+            // Leaving Smooth for Custom: back to dropping frames before resolution (what Custom
+            // starts with after a relaunch), then the manual values.
+            engine.setPreset(.balanced)
+            engine.setFrameRate(new.frameRate)
+            engine.setBitrate(mbps: new.bitrateMbps)
+            return
+        }
+        if new.bitrateMbps != old.bitrateMbps { engine.setBitrate(mbps: new.bitrateMbps) }
+        if new.frameRate != old.frameRate { engine.setFrameRate(new.frameRate) }
     }
 
     private func streamStateChanged(_ state: StreamState) {

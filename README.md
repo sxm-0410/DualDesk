@@ -14,4 +14,10 @@ A native macOS app (Swift) captures a display, hardware-encodes it as H.264 and 
 
 Status and what to do next: [docs/NEXT-TASKS.md](docs/NEXT-TASKS.md). Mac build and manual test steps: [mac/README.md](mac/README.md).
 
+## Install the Mac app
+
+There is no hosted download yet: build the DMG with `scripts/build-release.sh` (needs Xcode, `brew install xcodegen create-dmg`); it writes `dist/DualDesk-<version>.dmg` and its SHA-256. Open the DMG and drag DualDesk onto Applications. The build is not notarized, so the first launch needs right-click > Open (or System Settings > Privacy & Security > Open Anyway), and Screen Recording must be granted once (System Settings > Privacy & Security > Screen & System Audio Recording). Details, and the Developer ID + notarization stage for later: [mac/README.md](mac/README.md#release-dmg).
+
+## Build from source
+
 Requirements: Apple silicon Mac on macOS 14+, Xcode 16+, Node 20+, a free Cloudflare account for the pairing service (`cd server && npx wrangler login && npx wrangler deploy`).

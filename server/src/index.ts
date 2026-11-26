@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import {
-  CODE_TTL_MS, Limiter, canRelay, ipKey, isValidCode, parseHello, parseMessage, sanitizeRelay, type Hello, type Role,
+  Limiter, advanceRoom, canJoinRoom, canRelay, ipKey, isValidCode, parseHello, parseMessage, registerRoom, restoreRoom,
+  retireRoom, roomAlarm, sanitizeRelay, type Hello, type RetireReason, type Role, type RoomRecord,
 } from "./logic";
 
 const VIEWER_MAX_ATTEMPTS = 5; // F3
@@ -69,58 +70,104 @@ export default {
   },
 } satisfies ExportedHandler<Env>;
 
-/** One room per code. Holds at most one host and one viewer; relays signaling. */
+/**
+ * One room per code. Holds at most one host and one viewer; relays signaling.
+ * The code's lifecycle (open, retired, deadlines) is persisted with an alarm, so a spent or
+ * expired code stays refused after eviction or restart until its tombstone is purged.
+ */
 export class Room extends DurableObject<Env> {
   private host?: WebSocket;
   private viewer?: WebSocket;
-  private retired = false;
+  private rec: RoomRecord | null = null;
   private hello?: Hello;
-  private expiry?: ReturnType<typeof setTimeout>;
+  // A timer, not the alarm: it only matters while both sockets are open, and sockets do not
+  // survive a restart (the code is already retired as used by then).
   private helloTimer?: ReturnType<typeof setTimeout>;
   private relayWindow = 0;
   private relayCount = 0;
 
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      const stored = (await ctx.storage.get<RoomRecord>("room")) ?? null;
+      this.rec = restoreRoom(stored, Date.now());
+      if (this.rec !== stored) await this.save();
+    });
+  }
+
   async fetch(req: Request): Promise<Response> {
+    await this.advance();
     const role = req.headers.get("x-role") as Role | null;
     if (role === "host") return this.onHost();
     if (role === "viewer") return this.onViewer();
     return new Response("bad request", { status: 400 });
   }
 
-  private onHost(): Response {
+  /** Fires at the code's expiry or at the tombstone's purge time. */
+  async alarm(): Promise<void> {
+    if (!(await this.advance())) await this.save(); // re-arms the deadline if this alarm fired early
+  }
+
+  /** Persists the record and its next deadline; deletes everything once there is no record. */
+  private async save(): Promise<void> {
+    const s = this.ctx.storage;
+    const at = roomAlarm(this.rec);
+    if (this.rec === null || at === null) {
+      await s.deleteAlarm();
+      await s.deleteAll();
+      return;
+    }
+    await s.put("room", this.rec);
+    await s.setAlarm(at);
+  }
+
+  /** Applies due deadlines (expiry, purge) to the record. Returns whether it changed (and was saved). */
+  private async advance(): Promise<boolean> {
+    const { rec, expired } = advanceRoom(this.rec, Date.now(), !!(this.host || this.viewer));
+    if (rec === this.rec) return false;
+    this.rec = rec;
+    if (expired) {
+      send(this.host, { type: "code-expired" });
+      this.host?.close(1000, "expired");
+    }
+    await this.save();
+    return true;
+  }
+
+  private retire(reason: RetireReason): boolean {
+    const rec = retireRoom(this.rec, reason, Date.now());
+    if (rec === this.rec) return false;
+    this.rec = rec;
+    return true;
+  }
+
+  private async onHost(): Promise<Response> {
     const [client, ws] = socketPair();
-    if (this.host || this.retired) {
+    const rec = this.host ? null : registerRoom(this.rec, Date.now());
+    if (!rec || rec.phase !== "open") {
       send(ws, { type: "error", reason: "code_in_use" });
       ws.close(1008, "code in use");
       return new Response(null, { status: 101, webSocket: client });
     }
+    this.rec = rec;
     this.host = ws;
-    const expiresAt = Date.now() + CODE_TTL_MS;
-    send(ws, { type: "registered", code: this.ctx.id.name, expiresAt });
-    this.expiry = setTimeout(() => {
-      if (this.retired) return;
-      this.retired = true;
-      send(this.host, { type: "code-expired" });
-      this.host?.close(1000, "expired");
-    }, CODE_TTL_MS);
-
     ws.addEventListener("message", (e) => this.onMessage("host", e.data));
     ws.addEventListener("close", () => this.onClose("host"));
     ws.addEventListener("error", () => this.onClose("host"));
+    await this.save(); // arms the expiry alarm at expiresAt
+    send(ws, { type: "registered", code: this.ctx.id.name, expiresAt: rec.expiresAt });
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  private onViewer(): Response {
+  private async onViewer(): Promise<Response> {
     const [client, ws] = socketPair();
-    if (!this.host || this.retired || this.viewer) {
+    if (!this.host || this.viewer || !canJoinRoom(this.rec, Date.now())) {
       send(ws, { type: "error", reason: "invalid_code" });
       ws.close(1008, "invalid code");
       return new Response(null, { status: 101, webSocket: client });
     }
-    this.retired = true; // F4: code is spent the moment a viewer joins
-    clearTimeout(this.expiry);
+    this.retire("used"); // F4: code is spent the moment a viewer joins
     this.viewer = ws;
-    send(ws, { type: "joined" });
     this.helloTimer = setTimeout(() => {
       if (this.hello) return;
       send(this.host, { type: "code-expired" });
@@ -131,6 +178,8 @@ export class Room extends DurableObject<Env> {
     ws.addEventListener("message", (e) => this.onMessage("viewer", e.data));
     ws.addEventListener("close", () => this.onClose("viewer"));
     ws.addEventListener("error", () => this.onClose("viewer"));
+    await this.save(); // replaces the expiry alarm with the tombstone purge
+    send(ws, { type: "joined" });
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -163,8 +212,7 @@ export class Room extends DurableObject<Env> {
   private onClose(role: Role): void {
     if (role === "host" && this.host) {
       this.host = undefined;
-      this.retired = true;
-      clearTimeout(this.expiry);
+      if (this.retire("host-left")) void this.save();
       clearTimeout(this.helloTimer);
       send(this.viewer, { type: "peer-left" });
       this.viewer?.close(1000, "host left");

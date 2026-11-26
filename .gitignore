@@ -6,3 +6,4 @@ DerivedData/
 *.xcodeproj
 playwright-report/
 test-results/
+dist/

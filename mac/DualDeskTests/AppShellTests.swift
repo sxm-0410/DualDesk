@@ -42,6 +42,7 @@ final class FakeShellEngine: StreamControlling {
     func restartCapture() { log.append("restartCapture") }
     func setBitrate(mbps: Double) { log.append("bitrate(\(mbps))") }
     func setFrameRate(_ fps: Int) { log.append("fps(\(fps))") }
+    func setPreset(_ preset: QualityPreset) { log.append("preset(\(preset.rawValue))") }
     func stop() {
         log.append("stop")
         running = false
@@ -466,6 +467,60 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(store.load().frameRate, 30)
     }
 
+    func testPresetAppliesLiveAsOneCallAndPersists() {
+        let model = makeModel()
+        XCTAssertEqual(model.settings.quality, .balanced, "default")
+        model.setQuality(.sharp)
+        XCTAssertEqual(engine.log, ["preset(sharp)"], "both values in one engine call, no separate setters")
+        XCTAssertEqual(model.settings.frameRate, 30)
+        XCTAssertEqual(model.settings.bitrateMbps, 25)
+        XCTAssertEqual(store.load().quality, .sharp)
+        model.setQuality(.sharp)
+        XCTAssertEqual(engine.log, ["preset(sharp)"], "re-selecting the current preset is a no-op")
+        model.setQuality(.smooth)
+        XCTAssertEqual(engine.log, ["preset(sharp)", "preset(smooth)"])
+        XCTAssertEqual(store.load().frameRate, 60)
+        XCTAssertEqual(store.load().bitrateMbps, 20)
+        XCTAssertEqual(store.load().quality, .smooth)
+    }
+
+    func testManualChangeSwitchesToCustom() {
+        let model = makeModel { $0.applyQuality(.sharp) }
+        XCTAssertEqual(model.settings.quality, .sharp)
+        model.settings.bitrateMbps = 18
+        XCTAssertEqual(model.settings.quality, .custom, "slider moved: no silent drift from Sharp")
+        XCTAssertEqual(engine.log, ["bitrate(18.0)"])
+        XCTAssertEqual(store.load().quality, .custom)
+        XCTAssertEqual(store.load().bitrateMbps, 18)
+
+        model.setQuality(.balanced)
+        XCTAssertEqual(model.settings.quality, .balanced)
+        model.settings.frameRate = 30
+        XCTAssertEqual(model.settings.quality, .custom, "frame rate changed by hand")
+        XCTAssertEqual(engine.log, ["bitrate(18.0)", "preset(balanced)", "fps(30)"])
+
+        // Writing back the current value (SwiftUI does this) keeps the preset.
+        model.setQuality(.sharp)
+        model.settings.frameRate = 30
+        model.settings.bitrateMbps = 25
+        XCTAssertEqual(model.settings.quality, .sharp)
+    }
+
+    func testLeavingSmoothForCustomRestoresKeepResolution() {
+        let model = makeModel { $0.applyQuality(.smooth) }
+        model.settings.frameRate = 30
+        XCTAssertEqual(model.settings.quality, .custom)
+        XCTAssertEqual(engine.log, ["preset(balanced)", "fps(30)", "bitrate(20.0)"])
+        XCTAssertTrue(model.settings.streamSettings.keepsResolution)
+
+        engine.log = []
+        model.setQuality(.smooth)
+        model.setQuality(.custom) // picked Custom directly: values kept
+        XCTAssertEqual(engine.log, ["preset(smooth)", "preset(balanced)", "fps(60)", "bitrate(20.0)"])
+        XCTAssertEqual(model.settings.frameRate, 60)
+        XCTAssertEqual(model.settings.bitrateMbps, 20)
+    }
+
     func testTerminationRemovesDisplaySynchronously() async {
         let model = makeModel()
         model.start()
@@ -625,6 +680,62 @@ final class AppSettingsTests: XCTestCase {
         s.bitrateMbps = 7
         store.save(s)
         XCTAssertEqual(store.load(), s)
+    }
+
+    func testQualityChoiceMapping() {
+        XCTAssertEqual(QualityChoice.allCases.map(\.preset), [.sharp, .balanced, .smooth, nil])
+        for preset in QualityPreset.allCases { XCTAssertEqual(QualityChoice(preset).preset, preset) }
+        XCTAssertEqual(QualityChoice(nil), .custom)
+        for choice in QualityChoice.allCases { XCTAssertFalse(choice.hint.isEmpty) }
+
+        var s = AppSettings()
+        XCTAssertEqual(s.quality, .balanced)
+        XCTAssertEqual(s.streamSettings, StreamSettings(preset: .balanced))
+        s.applyQuality(.sharp)
+        XCTAssertEqual(s.frameRate, 30)
+        XCTAssertEqual(s.bitrateMbps, 25)
+        XCTAssertEqual(s.streamSettings, StreamSettings(preset: .sharp))
+        s.applyQuality(.smooth)
+        XCTAssertEqual(s.frameRate, 60)
+        XCTAssertEqual(s.bitrateMbps, 20)
+        XCTAssertFalse(s.streamSettings.keepsResolution, "Smooth keeps its congestion behaviour")
+        s.applyQuality(.custom)
+        XCTAssertEqual(s.frameRate, 60, "Custom keeps the values")
+        XCTAssertEqual(s.streamSettings, StreamSettings(bitrateMbps: 20, frameRate: 60))
+        s.applyQuality(.balanced)
+        s.bitrateMbps = 12
+        XCTAssertEqual(s.quality, .custom)
+        XCTAssertEqual(s.streamSettings, StreamSettings(bitrateMbps: 12, frameRate: 60))
+    }
+
+    func testQualityRoundTripAndOldStores() {
+        let store = freshStore()
+        for choice in QualityChoice.allCases {
+            var s = AppSettings()
+            s.applyQuality(choice)
+            if choice == .custom { s.bitrateMbps = 9; s.frameRate = 30 }
+            store.save(s)
+            XCTAssertEqual(store.load(), s, "\(choice)")
+            XCTAssertEqual(store.load().quality, choice)
+        }
+
+        // Stores from before the picker: the matching preset, else Custom.
+        let cases: [(String, QualityChoice)] = [
+            (#"{"mode":"mirror","frameRate":60,"bitrateMbps":20}"#, .balanced),
+            (#"{"frameRate":30,"bitrateMbps":25}"#, .sharp),
+            (#"{"frameRate":30,"bitrateMbps":12}"#, .custom),
+            (#"{"mode":"mirror"}"#, .balanced),
+            (#"{"frameRate":60,"bitrateMbps":20,"quality":"ultra"}"#, .balanced),
+            (#"{"frameRate":30,"bitrateMbps":12,"quality":"sharp"}"#, .custom), // values win
+            (#"{"frameRate":60,"bitrateMbps":20,"quality":"smooth"}"#, .smooth),
+        ]
+        for (json, expected) in cases {
+            store.defaults.set(Data(json.utf8), forKey: SettingsStore.key)
+            XCTAssertEqual(store.load().quality, expected, json)
+        }
+        store.defaults.set(Data(#"{"frameRate":30,"bitrateMbps":12,"quality":"sharp"}"#.utf8), forKey: SettingsStore.key)
+        XCTAssertEqual(store.load().bitrateMbps, 12)
+        XCTAssertEqual(store.load().frameRate, 30)
     }
 
     func testPartialOrCorruptStoredValuesFallBack() throws {

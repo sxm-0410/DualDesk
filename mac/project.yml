@@ -16,6 +16,9 @@ settings:
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: LFFCQHYW9K
     ENABLE_HARDENED_RUNTIME: NO
+    # Version: the single source. scripts/build-release.sh reads both from here.
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
 targets:
   DualDesk:
     type: application
@@ -32,10 +35,13 @@ targets:
         ENABLE_APP_SANDBOX: NO
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: DualDesk/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
       path: DualDesk/Info.plist
       properties:
         CFBundleDisplayName: DualDesk
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSMinimumSystemVersion: "14.0"
         NSScreenCaptureUsageDescription: DualDesk captures your screen to show it on another device.
         NSLocalNetworkUsageDescription: DualDesk uses the local network to stream your display to another device.

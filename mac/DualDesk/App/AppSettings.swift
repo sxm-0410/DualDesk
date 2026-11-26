@@ -49,6 +49,50 @@ enum ResolutionChoice: Equatable, Codable, Hashable {
     case preset(ResolutionPreset)
 }
 
+/// The quality picker: one of the engine's `QualityPreset`s, or the user's own frame rate and
+/// bitrate ("Custom"). Persisted by raw value.
+enum QualityChoice: String, CaseIterable, Codable {
+    case sharp, balanced, smooth, custom
+
+    init(_ preset: QualityPreset?) {
+        switch preset {
+        case .sharp: self = .sharp
+        case .balanced: self = .balanced
+        case .smooth: self = .smooth
+        case nil: self = .custom
+        }
+    }
+
+    /// The engine preset; nil for `.custom`.
+    var preset: QualityPreset? {
+        switch self {
+        case .sharp: return .sharp
+        case .balanced: return .balanced
+        case .smooth: return .smooth
+        case .custom: return nil
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .sharp: return "Sharp"
+        case .balanced: return "Balanced"
+        case .smooth: return "Smooth"
+        case .custom: return "Custom"
+        }
+    }
+
+    /// One plain-language line: what the choice favors.
+    var hint: String {
+        switch self {
+        case .sharp: return "Favors crisp text: 30 fps with more detail in every frame. Best for reading and writing."
+        case .balanced: return "Sharp text at 60 fps. On a weak network it drops frames, never detail."
+        case .smooth: return "Favors fluid motion at 60 fps. On a weak network the picture softens instead of stuttering."
+        case .custom: return "Your own frame rate and quality. Pick a preset to set both again."
+        }
+    }
+}
+
 /// Everything the user can set in the shell; persisted (F14).
 struct AppSettings: Equatable, Codable {
     var mode: ShareMode = .extend
@@ -57,20 +101,49 @@ struct AppSettings: Equatable, Codable {
     var resolution: ResolutionChoice = .matchViewer
     /// Off by default so the virtual display is 1:1 with the viewer's pixels.
     var hiDPI: Bool = false
-    var frameRate: Int = StreamSettings.defaultFrameRate
-    var bitrateMbps: Double = StreamSettings.defaultBitrateMbps
+    /// Changing the frame rate or bitrate by hand switches `quality` to `.custom` (no silent
+    /// drift from a preset); `applyQuality` sets all three together.
+    var frameRate: Int = StreamSettings.defaultFrameRate {
+        didSet { if frameRate != oldValue { quality = .custom } }
+    }
+    var bitrateMbps: Double = StreamSettings.defaultBitrateMbps {
+        didSet { if bitrateMbps != oldValue { quality = .custom } }
+    }
+    /// The quality picker's value (default Balanced: 60 fps, 20 Mbps).
+    var quality: QualityChoice = .balanced
     /// The menu bar item is a convenience; DualDesk stays a regular Dock app either way.
     var showMenuBarIcon: Bool = true
 
     var arrangement: DisplayArrangement { DisplayArrangement(placement: placement, alignment: alignment) }
 
-    var streamSettings: StreamSettings { StreamSettings(bitrateMbps: bitrateMbps, frameRate: frameRate) }
+    /// What the engine is configured with: the preset (including its congestion behaviour) or,
+    /// for Custom, the frame rate and bitrate (frames are dropped before resolution).
+    var streamSettings: StreamSettings {
+        if let preset = quality.preset { return StreamSettings(preset: preset) }
+        return StreamSettings(bitrateMbps: bitrateMbps, frameRate: frameRate)
+    }
 
-    /// Values from an older or hand-edited store are snapped into range.
+    /// Selects `choice`: a preset sets the frame rate and bitrate to its values; Custom keeps them.
+    mutating func applyQuality(_ choice: QualityChoice) {
+        if let preset = choice.preset {
+            frameRate = preset.frameRate
+            bitrateMbps = preset.bitrateMbps
+        }
+        quality = choice // last: the didSets above mark it Custom
+    }
+
+    /// Values from an older or hand-edited store are snapped into range; a preset whose values
+    /// do not match the stored frame rate and bitrate becomes Custom (the values win).
     func sanitized() -> AppSettings {
         var s = self
+        let choice = quality
         s.frameRate = StreamSettings.snapFrameRate(frameRate)
         s.bitrateMbps = StreamSettings.clampBitrate(bitrateMbps)
+        if let preset = choice.preset, preset.frameRate == s.frameRate, preset.bitrateMbps == s.bitrateMbps {
+            s.quality = choice
+        } else {
+            s.quality = .custom
+        }
         return s
     }
 
@@ -79,7 +152,7 @@ struct AppSettings: Equatable, Codable {
     // Tolerant decoding: a missing or unknown field falls back to its default instead of losing
     // every other remembered setting.
     private enum CodingKeys: String, CodingKey {
-        case mode, placement, alignment, resolution, hiDPI, frameRate, bitrateMbps, showMenuBarIcon
+        case mode, placement, alignment, resolution, hiDPI, frameRate, bitrateMbps, quality, showMenuBarIcon
     }
 
     init(from decoder: Decoder) throws {
@@ -93,6 +166,10 @@ struct AppSettings: Equatable, Codable {
         frameRate = (try? c.decode(Int.self, forKey: .frameRate)) ?? d.frameRate
         bitrateMbps = (try? c.decode(Double.self, forKey: .bitrateMbps)) ?? d.bitrateMbps
         showMenuBarIcon = (try? c.decode(Bool.self, forKey: .showMenuBarIcon)) ?? d.showMenuBarIcon
+        // A store from before the picker (or an unknown value): the preset the stored frame rate
+        // and bitrate equal (60 fps 20 Mbps is Balanced, 30 fps 25 Mbps Sharp), else Custom.
+        quality = (try? c.decode(QualityChoice.self, forKey: .quality))
+            ?? QualityChoice(StreamSettings(bitrateMbps: bitrateMbps, frameRate: frameRate).preset)
     }
 }
 

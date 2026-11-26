@@ -178,11 +178,19 @@ private struct StreamSection: View {
     }
 }
 
-/// Frame rate and quality (main window and Settings); applied live and remembered.
+/// Quality preset, frame rate and bitrate (main window and Settings); applied live and remembered.
+/// A preset sets both values; changing either by hand switches the preset picker to Custom.
 struct StreamControls: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
+        Picker("Preset", selection: Binding(get: { model.settings.quality }, set: { model.setQuality($0) })) {
+            ForEach(QualityChoice.allCases, id: \.self) { Text($0.label).tag($0) }
+        }
+        .pickerStyle(.segmented)
+        Text(model.settings.quality.hint)
+            .font(.caption)
+            .foregroundStyle(.secondary)
         Picker("Frame rate", selection: $model.settings.frameRate) {
             ForEach(StreamSettings.supportedFrameRates, id: \.self) { Text("\($0) fps").tag($0) }
         }
