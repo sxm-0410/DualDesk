@@ -12,9 +12,9 @@ enum DualDeskMain {
 }
 
 struct DualDeskApp: App {
+    @NSApplicationDelegateAdaptor(ShellAppDelegate.self) private var delegate
+
     var body: some Scene {
-        WindowGroup {
-            ContentView()
-        }
+        ShellScenes(model: delegate.model) // App shell: App/ and UI/
     }
 }
