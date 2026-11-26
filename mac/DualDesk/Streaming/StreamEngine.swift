@@ -149,6 +149,29 @@ final class StreamEngine: ObservableObject {
         switchSource(to: target)
     }
 
+    /// Restarts capture of the CURRENT source in place, keeping the peer connection (the viewer
+    /// stays connected, nothing is renegotiated). Use it when the captured display changed its mode
+    /// but kept its display ID (Extend resized in place): `retarget(_:)` to the same ID is a no-op,
+    /// while this rebuilds the SCStream so the new pixel size is picked up. Without a viewer
+    /// session there is nothing to restart (the next session starts fresh); while stopped it does
+    /// nothing.
+    func restartCapture() {
+        guard running, let source else { return }
+        guard !source.needsScreenRecording || deps.screenRecordingGranted() else {
+            needPermission(for: source)
+            return
+        }
+        guard let a = active, let capturer = a.capturer else { return }
+        let id = a.id
+        captureError = nil
+        captureOps.enqueue { [weak self] in
+            do { try await capturer.retarget(to: source) } catch {
+                guard let self, self.isCurrent(id) else { return }
+                self.captureError = "restart capture of \(source): \(error)"
+            }
+        }
+    }
+
     /// Quality, 4...25 Mbps (clamped). Applied live.
     func setBitrate(mbps: Double) {
         settings.setBitrate(mbps: mbps)

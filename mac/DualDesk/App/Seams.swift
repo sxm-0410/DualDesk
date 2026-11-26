@@ -20,6 +20,8 @@ protocol StreamControlling: AnyObject {
 
     func start(source: StreamSource)
     func retarget(_ displayID: CGDirectDisplayID)
+    /// Restarts capture of the current source in place (same display ID, new mode).
+    func restartCapture()
     func setBitrate(mbps: Double)
     func setFrameRate(_ fps: Int)
     func stop()
@@ -112,6 +114,15 @@ protocol LoginItemControlling: AnyObject {
     /// Human-readable status when it is not simply on or off (e.g. needs approval).
     var statusNote: String? { get }
     func setEnabled(_ enabled: Bool) throws
+}
+
+/// Never enabled and never changed: headless runs (`--stream-test --extend`) leave the user's
+/// login items alone.
+@MainActor
+final class DisabledLoginItem: LoginItemControlling {
+    var isEnabled: Bool { false }
+    var statusNote: String? { nil }
+    func setEnabled(_ enabled: Bool) throws {}
 }
 
 @MainActor

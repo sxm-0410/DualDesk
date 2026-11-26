@@ -340,10 +340,20 @@ final class DisplayManager {
             guard let mode = CGDisplayCopyDisplayMode(id) else { return false }
             return matches(mode, request)
         }
-        if waitUntil(timeout: 3, isCurrent) { return }
+        // macOS usually switches to the one mode it was given by itself; with HiDPI it often stays
+        // on the 1x duplicate of it. Give it a moment, then switch explicitly as soon as the mode
+        // is offered. (Waiting the whole timeout first made every HiDPI change take over 3 s.)
+        if waitUntil(timeout: 0.25, isCurrent) { return }
         let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
-        let modes = (CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode]) ?? []
-        guard let mode = modes.first(where: { matches($0, request) }) else {
+        var offered: CGDisplayMode?
+        _ = waitUntil(timeout: 2.75) {
+            if isCurrent() { return true }
+            offered = (CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode])?.first { matches($0, request) }
+            return offered != nil
+        }
+        if isCurrent() { return }
+        guard let mode = offered else {
+            let modes = (CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode]) ?? []
             func text(_ m: CGDisplayMode?) -> String {
                 guard let m else { return "none" }
                 return "\(m.width)x\(m.height)pt/\(m.pixelWidth)x\(m.pixelHeight)px@\(m.refreshRate)"
@@ -414,6 +424,13 @@ final class DisplayManager {
     /// and SIGHUP. Called automatically on the first create; safe to call again. A crash or
     /// SIGKILL cannot run code, but the window server removes the display when the process dies.
     static func installTerminationCleanup() {
+        installTerminationCleanup(exitOnSignal: true)
+    }
+
+    /// `exitOnSignal: false` is for a host that handles SIGINT/SIGTERM/SIGHUP itself (the headless
+    /// `--stream-test --extend` harness stops sharing and exits 0): the virtual display is still
+    /// removed the moment the signal arrives, but the process is not killed. The first call wins.
+    static func installTerminationCleanup(exitOnSignal: Bool) {
         registryLock.lock()
         defer { registryLock.unlock() }
         guard !cleanupInstalled else { return }
@@ -430,6 +447,7 @@ final class DisplayManager {
             source.setEventHandler {
                 log.info("signal \(sig): removing virtual display before exiting")
                 DisplayManager.destroyAll()
+                guard exitOnSignal else { return }
                 // Re-deliver with the default action so the exit status still says "killed by sig".
                 // Process-directed: this dispatch thread blocks signals, so raise() would not land.
                 signal(sig, SIG_DFL)

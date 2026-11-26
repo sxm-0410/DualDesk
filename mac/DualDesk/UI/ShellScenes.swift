@@ -1,24 +1,40 @@
 import SwiftUI
 
 /// The main window and the menu bar item (F13).
+///
+/// The main window always opens on launch (ShellAppDelegate makes sure of it, also when macOS
+/// state restoration remembered it as closed), reopens on a Dock click, from the menu bar item and
+/// with Settings... (Cmd-,), and comes to the front on the current Space.
 struct ShellScenes: Scene {
     @ObservedObject var model: AppModel
 
     var body: some Scene {
         Window("DualDesk", id: MainView.windowID) {
             MainView(model: model)
+                .registersMainWindowOpener()
         }
         .windowResizability(.contentSize)
+        .commands {
+            // The main window holds every setting: Cmd-, brings it up instead of a second window.
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings...") { MainWindow.show() }
+                    .keyboardShortcut(",", modifiers: .command)
+            }
+        }
 
-        MenuBarExtra("DualDesk", systemImage: model.isRunning ? "display.2" : "display") {
+        MenuBarExtra {
             MenuBarContent(model: model)
+        } label: {
+            // Created at launch: registers openWindow so the closed main window can be reopened.
+            Image(systemName: model.isRunning ? "display.2" : "display")
+                .accessibilityLabel("DualDesk")
+                .registersMainWindowOpener()
         }
     }
 }
 
 struct MenuBarContent: View {
     @ObservedObject var model: AppModel
-    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Text(model.statusLine)
@@ -35,10 +51,8 @@ struct MenuBarContent: View {
         }
         .pickerStyle(.inline)
         Divider()
-        Button("Show DualDesk window") {
-            openWindow(id: MainView.windowID)
-            NSApp.activate(ignoringOtherApps: true)
-        }
+        Button("Show DualDesk window") { MainWindow.show() }
+            .registersMainWindowOpener()
         Button("Quit DualDesk") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
     }

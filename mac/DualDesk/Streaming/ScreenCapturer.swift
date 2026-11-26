@@ -26,6 +26,34 @@ final class ScreenCapturer: RTCVideoCapturer, VideoCapturing, SCStreamOutput, SC
 
     private static let log = Logger(subsystem: "com.sxm.dualdesk", category: "capture")
 
+    /// One successful capture start, for diagnostics.
+    struct StartReport: Sendable, CustomStringConvertible {
+        let displayID: CGDirectDisplayID
+        /// The display's native pixels and the frame size asked of ScreenCaptureKit.
+        let nativePixels: PixelSize
+        let frameSize: PixelSize
+        /// SCShareableContent queries until the display was listed (1 = at once) and the time they took.
+        let lookups: Int
+        let lookupMs: Int
+        let startMs: Int
+
+        var description: String {
+            "display(\(displayID)) native=\(nativePixels) frame=\(frameSize) lookups=\(lookups) lookupMs=\(lookupMs) startMs=\(startMs)"
+        }
+    }
+
+    /// Called after every successful `start` (any thread). The headless harness prints it as `CAPTURE=`.
+    static var onStart: (@Sendable (StartReport) -> Void)? {
+        get { hookLock.withLock { _onStart } }
+        set { hookLock.withLock { _onStart = newValue } }
+    }
+    private static let hookLock = NSLock()
+    private nonisolated(unsafe) static var _onStart: (@Sendable (StartReport) -> Void)?
+
+    /// Waits between SCShareableContent queries for a display that is not listed yet. A display
+    /// DualDesk has just created (Extend) can take a moment to show up there; about 3.5 s in all.
+    static let lookupBackoffMs = [50, 100, 200, 400, 800, 1000, 1000]
+
     private let sampleQueue = DispatchQueue(label: "com.sxm.dualdesk.screen-capture", qos: .userInteractive)
     private let lock = NSLock()
     // Guarded by `lock` (read on the sample queue).
@@ -68,7 +96,9 @@ final class ScreenCapturer: RTCVideoCapturer, VideoCapturing, SCStreamOutput, SC
         frameRate = StreamSettings.snapFrameRate(fps)
         // SCShareableContent shows the system prompt when access is missing: never reach it then.
         guard ScreenRecordingPermission.isGranted else { throw CaptureError.permissionDenied }
-        let display = try await findDisplay(displayID)
+        let began = Date()
+        let (display, lookups) = try await findDisplay(displayID)
+        let lookupMs = Int(Date().timeIntervalSince(began) * 1000)
         // SCDisplay width/height are points; the display mode knows the backing pixels.
         let points = PixelSize(width: display.width, height: display.height)
         let native = CaptureGeometry.nativePixels(ofDisplay: displayID) ?? points
@@ -91,14 +121,22 @@ final class ScreenCapturer: RTCVideoCapturer, VideoCapturing, SCStreamOutput, SC
         }
         startRepeatTimer()
         Self.log.info("capturing display \(self.displayID) (\(native.description, privacy: .public) px) at \(size.width)x\(size.height) px, \(self.frameRate) fps")
+        let report = StartReport(displayID: displayID, nativePixels: native, frameSize: size, lookups: lookups,
+                                 lookupMs: lookupMs, startMs: Int(Date().timeIntervalSince(began) * 1000))
+        Self.onStart?(report)
     }
 
-    /// A display DualDesk just created (Extend) can take a moment to appear in SCShareableContent.
-    private func findDisplay(_ id: CGDirectDisplayID, attempts: Int = 10) async throws -> SCDisplay {
-        for attempt in 1...attempts {
+    /// A display DualDesk just created (Extend) can take a moment to appear in SCShareableContent:
+    /// query again with growing waits (`lookupBackoffMs`). Returns the display and the query count.
+    private func findDisplay(_ id: CGDirectDisplayID) async throws -> (SCDisplay, Int) {
+        var lookups = 0
+        for wait in Self.lookupBackoffMs + [0] {
+            lookups += 1
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            if let display = content.displays.first(where: { $0.displayID == id }) { return display }
-            if attempt < attempts { try await Task.sleep(nanoseconds: 100_000_000) }
+            if let display = content.displays.first(where: { $0.displayID == id }) { return (display, lookups) }
+            // Gone for good (removed meanwhile): no point waiting.
+            guard wait > 0, DisplayList.activeIDs().contains(id) else { break }
+            try await Task.sleep(nanoseconds: UInt64(wait) * 1_000_000)
         }
         throw CaptureError.displayNotFound(id)
     }

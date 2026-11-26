@@ -39,6 +39,7 @@ final class FakeShellEngine: StreamControlling {
         }
     }
     func retarget(_ displayID: CGDirectDisplayID) { log.append("retarget(\(displayID))") }
+    func restartCapture() { log.append("restartCapture") }
     func setBitrate(mbps: Double) { log.append("bitrate(\(mbps))") }
     func setFrameRate(_ fps: Int) { log.append("fps(\(fps))") }
     func stop() {
@@ -118,11 +119,11 @@ final class FakeLoginItem: LoginItemControlling {
     }
 }
 
+/// A SettingsStore that keeps its values in memory. (A throwaway UserDefaults suite left a
+/// DualDeskTests.<uuid>.plist in ~/Library/Preferences for every test, even after
+/// removePersistentDomain: cfprefsd writes the emptied domain back.)
 private func freshStore() -> SettingsStore {
-    let suite = "DualDeskTests.\(UUID().uuidString)"
-    let defaults = UserDefaults(suiteName: suite)!
-    defaults.removePersistentDomain(forName: suite)
-    return SettingsStore(defaults: defaults)
+    SettingsStore(defaults: InMemoryDefaults())
 }
 
 private let laptop = ViewerInfo(width: 1920, height: 1080, dpr: 1, name: "Windows laptop")
@@ -142,11 +143,12 @@ final class AppModelTests: XCTestCase {
         store = freshStore()
     }
 
-    private func makeModel(_ configure: (inout AppSettings) -> Void = { _ in }) -> AppModel {
+    /// `leaveGrace` 0 (the default here) removes the display the moment its viewer goes.
+    private func makeModel(leaveGrace: TimeInterval = 0, _ configure: (inout AppSettings) -> Void = { _ in }) -> AppModel {
         var s = AppSettings()
         configure(&s)
         store.save(s)
-        return AppModel(engine: engine, display: display, loginItem: login, store: store)
+        return AppModel(engine: engine, display: display, loginItem: login, store: store, viewerLeaveGrace: leaveGrace)
     }
 
     func testExtendCreatesDisplayOnViewerJoinAndRemovesItOnLeave() async {
@@ -279,8 +281,82 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(display.creates, 1)
         XCTAssertEqual(display.changes, 1)
         XCTAssertEqual(display.log.last, "change(2304x1440,hiDPI=false)")
-        // Same ID after an in-place change: capture is restarted through the placeholder.
-        XCTAssertEqual(Array(engine.log.suffix(2)), ["start(\(AppModel.extendPlaceholder))", "retarget(101)"])
+        // Same ID after an in-place change: capture of that display restarts in place (no detour
+        // through the placeholder, no renegotiation).
+        XCTAssertEqual(Array(engine.log.suffix(2)), ["retarget(101)", "restartCapture"])
+        XCTAssertEqual(engine.log.filter { $0 == "start(\(AppModel.extendPlaceholder))" }.count, 1,
+                       "only the initial start used the placeholder")
+    }
+
+    /// What the engine really publishes when a viewer replaces another (F10): the old viewer's end
+    /// (nil) first, then the new one. The display is kept and resized, never removed and re-created.
+    func testReplacingViewerWithinTheGraceKeepsTheDisplay() async {
+        let model = makeModel(leaveGrace: 0.3)
+        model.start()
+        engine.join(laptop)
+        await model.waitForIdle()
+        XCTAssertEqual(model.virtualDisplayID, 101)
+
+        engine.leave()
+        await Task.yield()
+        XCTAssertEqual(model.virtualDisplayID, 101, "kept during the grace period")
+        engine.join(retinaLaptop)
+        await model.waitForIdle()
+        XCTAssertEqual(display.creates, 1)
+        XCTAssertEqual(display.destroys, 0)
+        XCTAssertEqual(display.changes, 1)
+        XCTAssertEqual(display.log.last(where: { $0.hasPrefix("change") }), "change(2304x1440,hiDPI=false)")
+        XCTAssertEqual(model.virtualDisplayID, 101)
+        XCTAssertEqual(engine.log.filter { $0 == "start(\(AppModel.extendPlaceholder))" }.count, 1,
+                       "the engine stayed on the display (only the initial start used the placeholder)")
+        XCTAssertEqual(engine.log.last, "restartCapture")
+
+        // A viewer that leaves for good: the display goes once the grace period is over.
+        engine.leave()
+        await Task.yield()
+        XCTAssertNotNil(model.virtualDisplayID)
+        await model.waitForIdle()
+        XCTAssertNil(model.virtualDisplayID)
+        XCTAssertEqual(display.destroys, 1)
+        XCTAssertEqual(engine.log.last, "start(\(AppModel.extendPlaceholder))")
+        XCTAssertNil(model.displayError)
+    }
+
+    func testStopAndModeSwitchDuringTheGraceRemoveTheDisplayAtOnce() async {
+        let model = makeModel(leaveGrace: 30)
+        model.start()
+        engine.join(laptop)
+        await model.waitForIdle()
+        engine.leave()
+        model.settings.mode = .mirror
+        await model.waitForIdle() // would take 30 s if the grace were still running
+        XCTAssertEqual(display.destroys, 1)
+        XCTAssertEqual(engine.log.last, "retarget(1)")
+
+        model.settings.mode = .extend
+        engine.join(laptop)
+        await model.waitForIdle()
+        XCTAssertEqual(display.creates, 2)
+        engine.leave()
+        model.stop()
+        await model.waitForIdle()
+        XCTAssertEqual(display.destroys, 2)
+        XCTAssertNil(model.displayError)
+    }
+
+    func testOwnRemovalOnTheWayOutIsNotAnError() async {
+        for grace in [0, 30.0] {
+            display = FakeVirtualDisplay()
+            let model = makeModel(leaveGrace: grace)
+            model.start()
+            engine.join(laptop)
+            await model.waitForIdle()
+            model.stop() // the engine reports the viewer gone: no grace period while stopping
+            display.onRemoved?(101) // e.g. DisplayManager's signal hook removed it first
+            XCTAssertNil(model.displayError, "grace \(grace)")
+            await model.waitForIdle() // returns at once: nothing is held for a next viewer
+            XCTAssertNil(model.virtualDisplayID)
+        }
     }
 
     func testResolutionAndHiDPIApplyLive() async {
@@ -303,6 +379,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(display.log.last, "change(2560x1440,hiDPI=true)")
         XCTAssertEqual(model.virtualDisplayRequest?.pixelWidth, 5120)
         XCTAssertEqual(display.creates, 1)
+        XCTAssertEqual(engine.log.last, "restartCapture", "in-place change: same display, capture restarted")
     }
 
     func testArrangementAppliesLive() async {

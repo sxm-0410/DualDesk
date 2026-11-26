@@ -354,6 +354,41 @@ final class StreamEngineTests: XCTestCase {
         engine.stop()
     }
 
+    func testRestartCaptureRestartsTheSameSourceInPlace() async {
+        let engine = makeEngine()
+        engine.restartCapture() // stopped: nothing to do
+        XCTAssertEqual(engine.state, .idle)
+        engine.start(source: .display(7))
+        engine.restartCapture() // running, but no viewer session: nothing to restart
+        await engine.waitForPendingWork()
+        XCTAssertTrue(capturers.isEmpty)
+
+        await until("waiting") { pairing.state == .waiting }
+        svc.opened[0].push(viewerJoined)
+        await until("offer sent") { svc.opened[0].sent.count >= 1 }
+        svc.opened[0].push(answerJSON)
+        sessions[0].onConnectionState?(.connected)
+        await until("streaming") { if case .streaming = engine.state { return true } else { return false } }
+
+        engine.retarget(7) // same display: retarget is a no-op...
+        await engine.waitForPendingWork()
+        XCTAssertEqual(capturers[0].log, ["start(60)"])
+        engine.restartCapture() // ...restartCapture rebuilds capture of it
+        await engine.waitForPendingWork()
+        XCTAssertEqual(capturers.count, 1, "the same capturer restarts; nothing is replaced")
+        XCTAssertEqual(capturers[0].log, ["start(60)", "retarget(display(7))"])
+        XCTAssertEqual(engine.source, .display(7))
+        XCTAssertFalse(sessions[0].closed)
+        XCTAssertEqual(sessions[0].offers, 1, "no renegotiation")
+        XCTAssertEqual(sessions.count, 1)
+
+        permission = false // revoked meanwhile: reported, never prompted
+        engine.restartCapture()
+        XCTAssertEqual(engine.state, .needsScreenRecordingPermission)
+        XCTAssertEqual(permissionRequests, 0)
+        XCTAssertTrue(sessions[0].closed)
+    }
+
     func testCaptureStartFailureFailsSessionButKeepsPairing() async {
         let engine = StreamEngine(pairing: pairing, dependencies: StreamEngine.Dependencies(
             screenRecordingGranted: { true }, requestScreenRecording: { false },

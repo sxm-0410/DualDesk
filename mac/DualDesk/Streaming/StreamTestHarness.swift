@@ -9,8 +9,14 @@ import Foundation
 ///     DualDesk --stream-test --service <baseURL> [--synthetic WxH] [--fps 30|60]
 ///              [--bitrate Mbps] [--display <CGDirectDisplayID>] [--preset sharp|balanced|smooth]
 ///              [--pattern bars|text] [--pattern-dump DIR] [--fit-viewer]
-///              [--control-stdin] [--stats-interval seconds]
+///              [--control-stdin] [--control-file PATH] [--stats-interval seconds]
+///     DualDesk --stream-test --service <baseURL> --extend [--match-viewer | --size WxH]
+///              [--placement left|right|above|below] [--alignment start|center|end] [--hidpi] ...
 ///     DualDesk --stream-test --request-screen-recording
+///
+/// `--extend` runs the real app model in Extend mode (AppModel + DisplayManager + StreamEngine, the
+/// UI's own code paths) and creates the virtual display while a viewer is connected; see
+/// StreamTestHarness+Extend.swift for its output and control lines.
 ///
 /// Starts PairingClient + StreamEngine with the synthetic source, or (without --synthetic) real
 /// ScreenCaptureKit capture of the main display (or --display). `--pattern text` draws the
@@ -21,11 +27,13 @@ import Foundation
 ///   STATE=<state>     on every engine state change (StreamState.description)
 ///   PAIRING=<state>   on every pairing state change
 ///   STATS=<json>      once per second while streaming (StreamStats)
+///   CAPTURE=...       each time ScreenCaptureKit capture of a display starts (size, lookups, timing)
 ///   PATTERN=...       with --pattern text: size and frame checksums
 ///   CONTROL=...       after each stdin command
 /// Exits 0 on SIGTERM/SIGINT after stopping the engine (sockets closed, session removed).
 /// Runs a real NSApplication event loop (CoreGraphics needs it) with no Dock icon or window.
-/// Never creates a virtual display and never asks for any permission; without Screen Recording
+/// Prints PID=<pid> first (a harness launched with `open` has no child PID for the caller).
+/// Without --extend it never creates a virtual display; it never asks for any permission; without Screen Recording
 /// access a display source prints STATE=needsScreenRecordingPermission. The one exception is the
 /// separate, explicit `--request-screen-recording` (manual use only, see mac/README.md): it calls
 /// `ScreenRecordingPermission.request()` once, prints PERMISSION=..., and exits after a minute.
@@ -53,6 +61,20 @@ final class StreamTestHarness: NSObject, NSApplicationDelegate {
         var fitViewer = false
         /// `--preset sharp|balanced|smooth` (applied after --fps / --bitrate).
         var preset: QualityPreset?
+        /// `--control-file PATH`: like `--control-stdin`, but lines appended to a file (for a harness
+        /// launched with `open`, which cannot be given a live stdin).
+        var controlFile: String?
+        /// `--extend`: run the real app model (AppModel + DisplayManager + StreamEngine) in Extend
+        /// mode; see StreamTestHarness+Extend.swift. The options below need it.
+        var extend = false
+        /// `--size WxH` (one of the presets) or `--match-viewer` (default).
+        var resolution: ResolutionChoice = .matchViewer
+        /// `--placement left|right|above|below` (default right).
+        var placement: DisplayPlacement = .right
+        /// `--alignment start|center|end` (default center).
+        var alignment: DisplayAlignment = .center
+        /// `--hidpi`: 2x backing store.
+        var hiDPI = false
     }
 
     struct UsageError: Error, CustomStringConvertible {
@@ -66,6 +88,7 @@ final class StreamTestHarness: NSObject, NSApplicationDelegate {
     nonisolated static func parse(_ arguments: [String]) throws -> Options {
         var service: URL?
         var options = Options(service: URL(string: "about:blank")!)
+        var extendOnly: [String] = []
         var it = arguments.dropFirst().makeIterator()
         func value(_ name: String) throws -> String {
             guard let v = it.next() else { throw UsageError(description: "\(name) needs a value") }
@@ -127,6 +150,38 @@ final class StreamTestHarness: NSObject, NSApplicationDelegate {
                 let raw = try value(arg)
                 guard let id = UInt32(raw) else { throw UsageError(description: "--display must be a display ID, got \(raw)") }
                 options.display = id
+            case "--control-file":
+                options.controlFile = try value(arg)
+            case "--extend":
+                options.extend = true
+            case "--size":
+                let raw = try value(arg)
+                guard let preset = ResolutionPreset(rawValue: raw.lowercased()) else {
+                    let sizes = ResolutionPreset.allCases.map(\.rawValue).joined(separator: ", ")
+                    throw UsageError(description: "--size must be one of \(sizes), got \(raw)")
+                }
+                options.resolution = .preset(preset)
+                extendOnly.append(arg)
+            case "--match-viewer":
+                options.resolution = .matchViewer
+                extendOnly.append(arg)
+            case "--placement":
+                let raw = try value(arg)
+                guard let p = DisplayPlacement(rawValue: raw.lowercased()) else {
+                    throw UsageError(description: "--placement must be left, right, above or below, got \(raw)")
+                }
+                options.placement = p
+                extendOnly.append(arg)
+            case "--alignment":
+                let raw = try value(arg)
+                guard let a = DisplayAlignment(rawValue: raw.lowercased()) else {
+                    throw UsageError(description: "--alignment must be start, center or end, got \(raw)")
+                }
+                options.alignment = a
+                extendOnly.append(arg)
+            case "--hidpi":
+                options.hiDPI = true
+                extendOnly.append(arg)
             default:
                 // Xcode adds its own "-Key value" arguments (-NSDocumentRevisionsDebugMode YES).
                 if arg.hasPrefix("--") { throw UsageError(description: "unknown option \(arg)") }
@@ -136,6 +191,12 @@ final class StreamTestHarness: NSObject, NSApplicationDelegate {
         if options.requestScreenRecording { return options }
         guard let service else { throw UsageError(description: "--service <baseURL> is required") }
         options.service = service
+        if let first = extendOnly.first, !options.extend {
+            throw UsageError(description: "\(first) needs --extend")
+        }
+        if options.extend, options.synthetic != nil || options.display != nil {
+            throw UsageError(description: "--extend captures the virtual display; it cannot be combined with --synthetic or --display")
+        }
         return options
     }
 
@@ -166,6 +227,8 @@ final class StreamTestHarness: NSObject, NSApplicationDelegate {
     private var subscriptions: Set<AnyCancellable> = []
     private var signalSources: [DispatchSourceSignal] = []
     private var stopping = false
+    /// Set with `--extend`.
+    private var extendDriver: ExtendTestDriver?
 
     init(options: Options) {
         self.options = options
@@ -177,6 +240,7 @@ final class StreamTestHarness: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Self.emit("PID=\(getpid())")
         installSignalHandlers()
         if options.requestScreenRecording {
             requestScreenRecordingOnce()
@@ -214,16 +278,26 @@ final class StreamTestHarness: NSObject, NSApplicationDelegate {
             }.store(in: &subscriptions)
         engine.$captureError.compactMap { $0 }
             .sink { Self.emit("CAPTURE_ERROR=\($0)") }.store(in: &subscriptions)
+        // CAPTURE=display(<id>) native=WxH frame=WxH lookups=<SCShareableContent queries> lookupMs= startMs=
+        ScreenCapturer.onStart = { Self.emit("CAPTURE=\($0)") }
 
-        let source: StreamSource
-        if let s = options.synthetic {
-            source = .synthetic(width: s.width, height: s.height)
+        if options.extend {
+            // The real app model drives the engine and the virtual display (Extend).
+            let driver = ExtendTestDriver(options: options, engine: engine)
+            extendDriver = driver
+            driver.start()
         } else {
-            source = .display(options.display ?? CGMainDisplayID())
+            let source: StreamSource
+            if let s = options.synthetic {
+                source = .synthetic(width: s.width, height: s.height)
+            } else {
+                source = .display(options.display ?? CGMainDisplayID())
+            }
+            Self.emit("SOURCE=\(source)")
+            engine.start(source: source)
         }
-        Self.emit("SOURCE=\(source)")
-        engine.start(source: source)
         if options.controlStdin { startStdinControl() }
+        if let path = options.controlFile { startFileControl(path: path) }
     }
 
     /// Renders the text pattern for the size the capturer will use, optionally writes its planes,
@@ -257,7 +331,37 @@ final class StreamTestHarness: NSObject, NSApplicationDelegate {
         thread.start()
     }
 
+    /// Lines appended to `path` (which must exist), applied like `--control-stdin` lines.
+    private func startFileControl(path: String) {
+        guard let handle = FileHandle(forReadingAtPath: path) else {
+            Self.emit("CONTROL=error(cannot read control file \(path))")
+            return
+        }
+        let thread = Thread { [weak self] in
+            var pending: [UInt8] = []
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty {
+                    Thread.sleep(forTimeInterval: 0.05)
+                    continue
+                }
+                pending.append(contentsOf: chunk)
+                while let newline = pending.firstIndex(of: 0x0A) {
+                    let line = String(decoding: pending[..<newline], as: UTF8.self).trimmingCharacters(in: .whitespaces)
+                    pending.removeSubrange(...newline)
+                    DispatchQueue.main.async { MainActor.assumeIsolated { self?.control(line) } }
+                }
+            }
+        }
+        thread.name = "dualdesk-file-control"
+        thread.start()
+    }
+
     private func control(_ line: String) {
+        if let extendDriver {
+            extendDriver.control(line)
+            return
+        }
         guard let engine, !line.isEmpty else { return }
         let parts = line.split(separator: " ").map(String.init)
         switch (parts.first?.lowercased(), parts.count) {
@@ -290,7 +394,9 @@ final class StreamTestHarness: NSObject, NSApplicationDelegate {
     }
 
     private func installSignalHandlers() {
-        for sig in [SIGTERM, SIGINT] {
+        // With --extend DisplayManager removes the display on these signals without exiting
+        // (installTerminationCleanup(exitOnSignal: false)); this handler then stops sharing and exits.
+        for sig in options.extend ? [SIGTERM, SIGINT, SIGHUP] : [SIGTERM, SIGINT] {
             signal(sig, SIG_IGN)
             let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             src.setEventHandler { [weak self] in
@@ -305,9 +411,21 @@ final class StreamTestHarness: NSObject, NSApplicationDelegate {
         guard !stopping else { return }
         stopping = true
         Self.emit("SIGNAL=\(sig)")
-        engine?.stop()
         let engine = self.engine
+        let driver = extendDriver
+        if let driver {
+            driver.beginShutdown()
+            // Never hang around with a virtual display: hard stop if the clean one stalls.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                DisplayManager.destroyAll()
+                Self.emit("EXIT=1")
+                exit(1)
+            }
+        } else {
+            engine?.stop()
+        }
         Task { @MainActor in
+            if let driver { await driver.finishShutdown() }
             await engine?.waitForPendingWork()
             // Let the WebSocket close frames leave before the process ends.
             try? await Task.sleep(nanoseconds: 300_000_000)

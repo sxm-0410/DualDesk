@@ -215,4 +215,35 @@ final class StreamPolicyTests: XCTestCase {
         XCTAssertFalse(real.requestScreenRecording)
         XCTAssertTrue(try StreamTestHarness.parse(["x", "--stream-test", "--request-screen-recording"]).requestScreenRecording)
     }
+
+    func testHarnessExtendArguments() throws {
+        let base = ["x", "--stream-test", "--service", "http://127.0.0.1:8787"]
+        let d = try StreamTestHarness.parse(base + ["--extend"])
+        XCTAssertTrue(d.extend)
+        XCTAssertEqual(d.resolution, .matchViewer)
+        XCTAssertEqual(d.placement, .right)
+        XCTAssertEqual(d.alignment, .center)
+        XCTAssertFalse(d.hiDPI)
+        XCTAssertNil(d.controlFile)
+        XCTAssertFalse(try StreamTestHarness.parse(base).extend)
+
+        let o = try StreamTestHarness.parse(base + ["--extend", "--size", "1600x900", "--placement", "Left",
+                                                   "--alignment", "end", "--hidpi", "--control-file", "/tmp/ctl"])
+        XCTAssertEqual(o.resolution, .preset(.p900))
+        XCTAssertEqual(o.placement, .left)
+        XCTAssertEqual(o.alignment, .end)
+        XCTAssertTrue(o.hiDPI)
+        XCTAssertEqual(o.controlFile, "/tmp/ctl")
+        XCTAssertEqual(try StreamTestHarness.parse(base + ["--extend", "--size", "1280x720", "--match-viewer"]).resolution,
+                       .matchViewer, "the last resolution flag wins")
+
+        XCTAssertThrowsError(try StreamTestHarness.parse(base + ["--placement", "left"]), "display flags need --extend")
+        XCTAssertThrowsError(try StreamTestHarness.parse(base + ["--hidpi"]))
+        XCTAssertThrowsError(try StreamTestHarness.parse(base + ["--extend", "--size", "1366x768"]), "presets only")
+        XCTAssertThrowsError(try StreamTestHarness.parse(base + ["--extend", "--placement", "diagonal"]))
+        XCTAssertThrowsError(try StreamTestHarness.parse(base + ["--extend", "--alignment", "middle"]))
+        XCTAssertThrowsError(try StreamTestHarness.parse(base + ["--extend", "--synthetic", "1920x1080"]))
+        XCTAssertThrowsError(try StreamTestHarness.parse(base + ["--extend", "--display", "1"]))
+        XCTAssertThrowsError(try StreamTestHarness.parse(base + ["--control-file"]))
+    }
 }

@@ -9,10 +9,11 @@ import os
 /// and the persisted settings, and keeps them in step:
 ///
 /// - Mirror: the engine captures the built-in display; no virtual display exists.
-/// - Extend: the virtual display exists exactly while sharing is running AND a viewer is connected.
+/// - Extend: the virtual display exists while sharing is running AND a viewer is connected.
 ///   It is created when the viewer joins (sized for that viewer), resized live when the resolution
-///   settings or the viewer change, arranged live, and removed when the viewer leaves, on Stop, on
-///   a mode switch to Mirror and on quit (F12). While no viewer is connected the engine's source
+///   settings or the viewer change (a replacing viewer resizes it, F10), arranged live, and removed
+///   when the viewer leaves (after `defaultViewerLeaveGrace`, 1 s, so a replacing viewer can take
+///   it over), and at once on Stop, on a mode switch to Mirror and on quit (F12). While no viewer is connected the engine's source
 ///   is a small synthetic placeholder, so the first frames of a new session are never the
 ///   built-in screen.
 ///
@@ -80,15 +81,26 @@ final class AppModel: ObservableObject {
     private var displayOperationInFlight = false
     private var reconcileTask: Task<Void, Never>?
     private var reconcileRequested = false
+    /// Runs while the virtual display is kept for a moment after its viewer left (see
+    /// `viewerLeaveGrace`); the display is removed when it ends without a new viewer.
+    private var leaveGraceTask: Task<Void, Never>?
+    private let viewerLeaveGrace: TimeInterval
+
+    /// How long the virtual display outlives its viewer. A viewer that replaces another (F10)
+    /// arrives a few milliseconds after the old one is reported gone (the engine publishes the
+    /// old viewer's end first); without this the display, and the windows the user put on it,
+    /// would be removed and re-created (with a new display ID) instead of simply resized.
+    static let defaultViewerLeaveGrace: TimeInterval = 1.0
 
     private static let log = Logger(subsystem: "com.sxm.dualdesk", category: "app")
 
     init(engine: StreamControlling, display: VirtualDisplayControlling, loginItem: LoginItemControlling,
-         store: SettingsStore) {
+         store: SettingsStore, viewerLeaveGrace: TimeInterval = AppModel.defaultViewerLeaveGrace) {
         self.engine = engine
         self.display = display
         self.loginItem = loginItem
         self.store = store
+        self.viewerLeaveGrace = viewerLeaveGrace
         self.settings = store.load()
         self.screenRecordingGranted = engine.hasScreenRecordingPermission
         self.startAtLogin = loginItem.isEnabled
@@ -108,7 +120,14 @@ final class AppModel: ObservableObject {
         let settings = store.load()
         let pairing = PairingClient()
         let engine = StreamEngine(pairing: pairing, settings: settings.streamSettings)
-        let model = AppModel(engine: engine, display: LiveVirtualDisplay(), loginItem: LiveLoginItem(), store: store)
+        return live(engine: engine, store: store, loginItem: LiveLoginItem())
+    }
+
+    /// The real model (DisplayManager.shared, live system status) around an engine the caller
+    /// built. The headless `--stream-test --extend` harness uses it with its own pairing service
+    /// and capturer factory, so it runs exactly the code paths the UI drives.
+    static func live(engine: StreamEngine, store: SettingsStore, loginItem: LoginItemControlling) -> AppModel {
+        let model = AppModel(engine: engine, display: LiveVirtualDisplay(), loginItem: loginItem, store: store)
         NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             .sink { [weak model] _ in model?.refreshSystemStatus() }
             .store(in: &model.cancellables)
@@ -136,8 +155,10 @@ final class AppModel: ObservableObject {
     /// Stops sharing: the viewer is disconnected, every pairing socket closes and the virtual
     /// display is removed. `start()` pairs again with a fresh code.
     func stop() {
-        engine.stop()
+        // Not running first: the engine's "viewer gone" must not start a grace period.
         isRunning = false
+        endLeaveGrace()
+        engine.stop()
         currentSource = nil
         scheduleReconcile()
     }
@@ -193,16 +214,18 @@ final class AppModel: ObservableObject {
     /// App quit: stop the engine and remove the virtual display synchronously (F12).
     func prepareForTermination() {
         reconcileTask?.cancel()
-        engine.stop()
         isRunning = false
+        endLeaveGrace()
+        engine.stop()
         display.destroyNow()
         virtualDisplayID = nil
         virtualDisplayRequest = nil
     }
 
-    /// Resolves once queued display work has finished (tests).
+    /// Resolves once queued display work has finished, including a pending removal after a
+    /// viewer left (tests, the headless harness).
     func waitForIdle() async {
-        while let task = reconcileTask { await task.value }
+        while let task = leaveGraceTask ?? reconcileTask { await task.value }
     }
 
     // MARK: - Observed changes
@@ -224,6 +247,7 @@ final class AppModel: ObservableObject {
             screenRecordingGranted = false
             if isRunning {
                 // The engine stopped itself (and pairing); follow it and remove the display.
+                endLeaveGrace()
                 isRunning = false
                 currentSource = nil
                 scheduleReconcile()
@@ -234,15 +258,40 @@ final class AppModel: ObservableObject {
     private func viewerChanged(_ newViewer: ViewerInfo?) {
         guard newViewer != viewer else { return }
         viewer = newViewer
+        if newViewer == nil, isRunning, settings.mode == .extend, virtualDisplayID != nil, viewerLeaveGrace > 0 {
+            // Keep the display for a moment: a replacing viewer resizes it instead (F10).
+            startLeaveGrace()
+            return
+        }
+        endLeaveGrace()
         scheduleReconcile()
+    }
+
+    private func startLeaveGrace() {
+        leaveGraceTask?.cancel()
+        let delay = UInt64(viewerLeaveGrace * 1_000_000_000)
+        leaveGraceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            guard let self, !Task.isCancelled else { return }
+            self.leaveGraceTask = nil
+            self.scheduleReconcile()
+        }
+    }
+
+    private func endLeaveGrace() {
+        leaveGraceTask?.cancel()
+        leaveGraceTask = nil
     }
 
     private func displayRemoved(_ id: CGDirectDisplayID) {
         guard !displayOperationInFlight, id == virtualDisplayID else { return }
-        Self.log.error("virtual display \(id) was removed by macOS")
         virtualDisplayID = nil
         virtualDisplayRequest = nil
         appliedArrangement = nil
+        // Removed while DualDesk is on its way out anyway (Stop, quit, a signal, a mode switch):
+        // that is not a failure worth reporting.
+        guard wantsVirtualDisplay || leaveGraceTask != nil else { return }
+        Self.log.error("virtual display \(id) was removed by macOS")
         displayError = "macOS removed the virtual display. Stop and start sharing to create it again."
     }
 
@@ -272,7 +321,11 @@ final class AppModel: ObservableObject {
     private func reconcile() async {
         if wantsVirtualDisplay {
             await ensureVirtualDisplay()
+        } else if leaveGraceTask != nil, isRunning, settings.mode == .extend {
+            // The viewer just left: keep the display (and the engine on it) until the grace
+            // period ends or the next viewer arrives.
         } else {
+            endLeaveGrace() // removing anyway (Stop, Mirror, permission lost): nothing to wait for
             if isRunning { point(at: idleSource()) }
             await removeVirtualDisplay()
         }
@@ -328,14 +381,13 @@ final class AppModel: ObservableObject {
     }
 
     /// Points the engine at `source` (live while running). `forceRestart` restarts capture of the
-    /// same display, by way of the placeholder, so a new display size is picked up.
+    /// same display in place (`restartCapture`), so a new display size is picked up.
     private func point(at source: StreamSource, forceRestart: Bool = false) {
         guard isRunning else { return }
-        if forceRestart, case .display = source, source == currentSource {
-            engine.start(source: Self.extendPlaceholder)
-            currentSource = Self.extendPlaceholder
+        if source == currentSource {
+            if forceRestart, case .display = source { engine.restartCapture() }
+            return
         }
-        guard source != currentSource else { return }
         switch source {
         case .display(let id): engine.retarget(id)
         case .synthetic: engine.start(source: source) // while running: switches the source live
